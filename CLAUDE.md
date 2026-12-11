@@ -35,6 +35,7 @@ Before building a module, read its file in `docs/spec/modules/` and the CMN rule
 10. Never call external systems (ETA, banks) inside a DB transaction. The worker does it after commit.
 11. No tax rates, payroll rates or legal deadlines hard-coded. They are effective-dated configuration marked "needs local validation".
 12. Numeric column precision (see `@mizan/shared`'s `NUMERIC_PRECISION`): money columns are `numeric(19,4)`, quantities and unit costs are `numeric(19,6)`, FX rates are `numeric(19,8)`. Round a money value to 2 decimals (half-up) only at a document's or report's printed TOTAL line (`roundForDocumentTotal`) — never inside the ledger (JournalLine, StockMove, ItemCost) before posting it, or repeated postings drift.
+13. Never catch an error inside `runInTransaction` and continue (`apps/api/src/db/context.ts`). A nested `runInTransaction` call joins the OUTER transaction — there is no savepoint — so catching an error from the inner work and carrying on leaves the outer transaction holding a write that looks fine in application code but that Postgres may already be treating as part of a failed statement. Let every error inside `runInTransaction` propagate, so the outermost call's transaction rolls back everything, including the writes made before the error.
 
 ## Phases
 P0 platform → P1 import/wholesale/export (smallest sellable) → P1b POS → P2 → P3 HR/payroll → P4 enterprise.

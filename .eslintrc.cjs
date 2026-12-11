@@ -1,11 +1,13 @@
 /* eslint-env node */
 
-// Registry for the module-boundary rule. Add an entry here for every real
-// module under apps/api/src/modules/ as it's created (Session 2+: M01, M02, ...)
-// so the rule can flag raw SQL that names another module's pgSchema directly.
-const MIZAN_MODULES = [
-  // { name: 'm01-org', schema: 'm01_org' },
-];
+const path = require('path');
+const { discoverModules } = require('./tools/eslint-plugin-mizan-boundaries/lib/discover-modules');
+
+// Derived automatically from the folders under apps/api/src/modules/ (each
+// must be named "mNN-name", e.g. m01-org; its pgSchema is the same name with
+// dashes replaced by underscores, e.g. m01_org). A new module is covered as
+// soon as its folder exists — nothing to edit here.
+const MIZAN_MODULES = discoverModules(path.join(__dirname, 'apps/api/src/modules'));
 
 // tsconfig-style path aliases to resolve for the module-boundary rule, if any
 // are ever added to apps/api/tsconfig.json's compilerOptions.paths. Empty for
@@ -36,6 +38,9 @@ module.exports = {
           'error',
           { aliases: MIZAN_MODULE_ALIASES, modules: MIZAN_MODULES },
         ],
+        // A module must use currentDb()/runInTransaction from db/context,
+        // never db/client (getDb) directly (CMN-07 transaction propagation).
+        'mizan-boundaries/no-db-client-in-modules': 'error',
       },
     },
     {
