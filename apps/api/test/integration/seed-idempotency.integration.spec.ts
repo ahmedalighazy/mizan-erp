@@ -63,7 +63,7 @@ describe('Seed loader idempotency (seed/fake_company.yaml)', () => {
     expect(firstRun.tenants).toHaveLength(1);
     expect(firstRun.legalEntities).toHaveLength(1);
     expect(firstRun.branches).toHaveLength(2);
-    expect(firstRun.locations).toHaveLength(5); // CAI-MAIN, CAI-DMG, CAI-POS, ALX-MAIN, ALX-POS
+    expect(firstRun.locations).toHaveLength(6); // CAI-MAIN, CAI-DMG, CAI-POS, ALX-MAIN, ALX-POS, TRANSIT
     expect(firstRun.identities).toHaveLength(6); // admin, accountant, storekeeper, sales_cai, mgr_alx, cashier1
   });
 });

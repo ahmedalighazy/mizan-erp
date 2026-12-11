@@ -52,6 +52,41 @@ export const roles = m02IamSchema.table(
   }),
 );
 
+// A fixed catalog of permission codes, shipped by each module (M02 spec:
+// "كتالوج ثابت يصدر مع كل موديول") — global, not tenant-scoped, unlike roles.
+export const permissions = m02IamSchema.table(
+  'permissions',
+  {
+    id: uuid('id').primaryKey(),
+    code: text('code').notNull(),
+    description: text('description').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    codeUnique: uniqueIndex('permissions_code_unique').on(table.code),
+  }),
+);
+
+export const rolePermissions = m02IamSchema.table(
+  'role_permissions',
+  {
+    id: uuid('id').primaryKey(),
+    roleId: uuid('role_id')
+      .notNull()
+      .references(() => roles.id),
+    permissionId: uuid('permission_id')
+      .notNull()
+      .references(() => permissions.id),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    rolePermissionUnique: uniqueIndex('role_permissions_role_permission_unique').on(
+      table.roleId,
+      table.permissionId,
+    ),
+  }),
+);
+
 // scopeType/scopeId together say what the assignment grants access to:
 //   'tenant'       -> scopeId is the tenant id itself (whole tenant)
 //   'legal_entity' -> scopeId is a m01-org LegalEntity id

@@ -3,7 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { and, eq } from 'drizzle-orm';
 import { currentDb } from '../../db/context';
 import { OrgService } from '../m01-org';
-import { identities, memberships, roleAssignments, roles } from './db/schema';
+import { identities, memberships, permissions, roleAssignments, rolePermissions, roles } from './db/schema';
 
 export type ScopeType = 'tenant' | 'legal_entity' | 'branch' | 'location';
 
@@ -35,6 +35,16 @@ export interface RoleAssignment {
   scopeId: string;
   validFrom: string;
   validTo: string | null;
+}
+
+export interface Permission {
+  id: string;
+  code: string;
+  description: string;
+}
+
+export interface Scope {
+  branchId?: string;
 }
 
 /**
@@ -116,6 +126,22 @@ export class IamService {
     return row as RoleAssignment;
   }
 
+  async upsertPermission(input: { code: string; description: string }): Promise<Permission> {
+    const [row] = await currentDb()
+      .insert(permissions)
+      .values({ id: randomUUID(), code: input.code, description: input.description })
+      .onConflictDoUpdate({ target: permissions.code, set: { description: input.description } })
+      .returning();
+    return row as Permission;
+  }
+
+  async grantPermissionToRole(input: { roleId: string; permissionId: string }): Promise<void> {
+    await currentDb()
+      .insert(rolePermissions)
+      .values({ id: randomUUID(), roleId: input.roleId, permissionId: input.permissionId })
+      .onConflictDoNothing({ target: [rolePermissions.roleId, rolePermissions.permissionId] });
+  }
+
   async getIdentityByEmail(email: string): Promise<Identity | null> {
     const [row] = await currentDb().select().from(identities).where(eq(identities.email, email));
     return (row as Identity) ?? null;
@@ -129,6 +155,41 @@ export class IamService {
     return (row as Membership) ?? null;
   }
 
+  /** This membership's role assignments that are valid today (CMN: scope + validity dates). */
+  private async getActiveAssignments(membershipId: string, tenantId: string): Promise<RoleAssignment[]> {
+    const assignments = await currentDb()
+      .select()
+      .from(roleAssignments)
+      .where(and(eq(roleAssignments.membershipId, membershipId), eq(roleAssignments.tenantId, tenantId)));
+
+    const today = new Date().toISOString().slice(0, 10);
+    return (assignments as RoleAssignment[]).filter(
+      (a) => a.validFrom <= today && (!a.validTo || a.validTo >= today),
+    );
+  }
+
+  private async roleHasPermission(roleId: string, permissionCode: string): Promise<boolean> {
+    const rows = await currentDb()
+      .select({ id: rolePermissions.id })
+      .from(rolePermissions)
+      .innerJoin(permissions, eq(rolePermissions.permissionId, permissions.id))
+      .where(and(eq(rolePermissions.roleId, roleId), eq(permissions.code, permissionCode)));
+    return rows.length > 0;
+  }
+
+  /** Does a single active assignment's scope cover this branch? (shared by getAccessibleBranchIds and can()) */
+  private async assignmentCoversBranch(assignment: RoleAssignment, branchId: string): Promise<boolean> {
+    if (assignment.scopeType === 'tenant') return true;
+    if (assignment.scopeType === 'branch') return assignment.scopeId === branchId;
+    if (assignment.scopeType === 'legal_entity') {
+      return (await this.org.listBranchIdsForLegalEntity(assignment.scopeId)).includes(branchId);
+    }
+    if (assignment.scopeType === 'location') {
+      return (await this.org.getBranchIdForLocation(assignment.scopeId)) === branchId;
+    }
+    return false;
+  }
+
   /**
    * Resolves the branch ids a membership's currently-active role assignments
    * grant access to, expanding legal_entity/location-scoped assignments down
@@ -136,15 +197,7 @@ export class IamService {
    * when any active assignment is tenant-scoped.
    */
   async getAccessibleBranchIds(membershipId: string, tenantId: string): Promise<'ALL' | Set<string>> {
-    const assignments = await currentDb()
-      .select()
-      .from(roleAssignments)
-      .where(and(eq(roleAssignments.membershipId, membershipId), eq(roleAssignments.tenantId, tenantId)));
-
-    const today = new Date().toISOString().slice(0, 10);
-    const active = (assignments as RoleAssignment[]).filter(
-      (a) => a.validFrom <= today && (!a.validTo || a.validTo >= today),
-    );
+    const active = await this.getActiveAssignments(membershipId, tenantId);
 
     const branchIds = new Set<string>();
     for (const assignment of active) {
@@ -169,5 +222,22 @@ export class IamService {
   async canAccessBranch(membershipId: string, tenantId: string, branchId: string): Promise<boolean> {
     const accessible = await this.getAccessibleBranchIds(membershipId, tenantId);
     return accessible === 'ALL' || accessible.has(branchId);
+  }
+
+  /**
+   * The general authorization decision: does this membership hold
+   * `permissionCode` (via any of its currently-active role assignments), AND
+   * — when `scope.branchId` is given — does that same assignment's scope
+   * cover that branch? Combines permission + scope + validity dates in one
+   * place, so a route guard never has to re-derive this logic.
+   */
+  async can(membershipId: string, tenantId: string, permissionCode: string, scope?: Scope): Promise<boolean> {
+    const active = await this.getActiveAssignments(membershipId, tenantId);
+    for (const assignment of active) {
+      if (!(await this.roleHasPermission(assignment.roleId, permissionCode))) continue;
+      if (!scope?.branchId) return true;
+      if (await this.assignmentCoversBranch(assignment, scope.branchId)) return true;
+    }
+    return false;
   }
 }

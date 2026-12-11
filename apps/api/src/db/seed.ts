@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { parse } from 'yaml';
 import { OrgService, type LocationType } from '../modules/m01-org';
-import { IamService } from '../modules/m02-iam';
+import { DEFAULT_ROLE_PERMISSIONS, IamService, PERMISSION_CATALOG } from '../modules/m02-iam';
 
 // Seed data never has a real validFrom date in the YAML — it's test/dev/demo
 // data (CLAUDE.md: "شركة النيل" is the fictional test company, never the
@@ -30,6 +30,7 @@ interface SeedLegalEntity {
   fiscal_year_start: string;
   costing: string;
   branches: SeedBranch[];
+  in_transit_location?: { code: string; name_ar: string; type: string };
 }
 
 interface SeedUserScope {
@@ -69,15 +70,28 @@ export async function loadSeed(filePath: string): Promise<void> {
 
   const tenant = await org.upsertTenant({ code: data.tenant.code, nameAr: data.tenant.name_ar });
 
+  const permissionsByCode = new Map<string, { id: string }>();
+  for (const definition of PERMISSION_CATALOG) {
+    permissionsByCode.set(definition.code, await iam.upsertPermission(definition));
+  }
+
   const roleCodes = new Set(data.users.map((u) => u.role));
   const rolesByCode = new Map<string, { id: string }>();
   for (const code of roleCodes) {
-    rolesByCode.set(code, await iam.upsertRole({ tenantId: tenant.id, code, name: code }));
+    const role = await iam.upsertRole({ tenantId: tenant.id, code, name: code });
+    rolesByCode.set(code, role);
+
+    for (const permissionCode of DEFAULT_ROLE_PERMISSIONS[code] ?? []) {
+      const permission = permissionsByCode.get(permissionCode);
+      if (permission) {
+        await iam.grantPermissionToRole({ roleId: role.id, permissionId: permission.id });
+      }
+    }
   }
 
   const entitiesByCode = new Map<string, { id: string }>();
   const branchesByCode = new Map<string, { id: string }>();
-  const locationsById = new Map<string, { id: string; branchId: string }>();
+  const locationsById = new Map<string, { id: string; branchId: string | null }>();
 
   for (const entitySeed of data.legal_entities) {
     const entity = await org.upsertLegalEntity({
@@ -108,11 +122,21 @@ export async function loadSeed(filePath: string): Promise<void> {
           branchId: branch.id,
           code: locationSeed.code,
           nameAr: locationSeed.name_ar,
-          type: locationSeed.type as LocationType,
+          type: locationSeed.type as Exclude<LocationType, 'in_transit'>,
           allowNegative: locationSeed.allow_negative,
         });
         locationsById.set(locationSeed.code, { id: location.id, branchId: branch.id });
       }
+    }
+
+    if (entitySeed.in_transit_location) {
+      const transitLocation = await org.upsertInTransitLocation({
+        tenantId: tenant.id,
+        legalEntityId: entity.id,
+        code: entitySeed.in_transit_location.code,
+        nameAr: entitySeed.in_transit_location.name_ar,
+      });
+      locationsById.set(entitySeed.in_transit_location.code, { id: transitLocation.id, branchId: null });
     }
   }
 

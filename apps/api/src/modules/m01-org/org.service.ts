@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { currentDb } from '../../db/context';
 import { branches, legalEntities, locations, tenants } from './db/schema';
 
@@ -38,7 +38,9 @@ export interface Location {
   id: string;
   tenantId: string;
   legalEntityId: string;
-  branchId: string;
+  // Only null for type === 'in_transit' — that location belongs to the
+  // legal entity, not one of its branches (DB check constraint enforces this).
+  branchId: string | null;
   code: string;
   nameAr: string;
   type: LocationType;
@@ -128,7 +130,7 @@ export class OrgService {
     branchId: string;
     code: string;
     nameAr: string;
-    type: LocationType;
+    type: Exclude<LocationType, 'in_transit'>;
     allowNegative?: boolean;
   }): Promise<Location> {
     const [row] = await currentDb()
@@ -146,6 +148,40 @@ export class OrgService {
       .onConflictDoUpdate({
         target: [locations.branchId, locations.code],
         set: { nameAr: input.nameAr, type: input.type, allowNegative: input.allowNegative ?? false },
+      })
+      .returning();
+    return row as Location;
+  }
+
+  /**
+   * The one location type with no branch (M01 section 5: "موقع قيد النقل"
+   * belongs to the legal entity, shared across its branches). At most one
+   * per legal entity — enforced by a partial unique index on
+   * (legalEntityId) WHERE type = 'in_transit', which is also the conflict
+   * target here so re-seeding stays idempotent.
+   */
+  async upsertInTransitLocation(input: {
+    tenantId: string;
+    legalEntityId: string;
+    code: string;
+    nameAr: string;
+  }): Promise<Location> {
+    const [row] = await currentDb()
+      .insert(locations)
+      .values({
+        id: randomUUID(),
+        tenantId: input.tenantId,
+        legalEntityId: input.legalEntityId,
+        branchId: null,
+        code: input.code,
+        nameAr: input.nameAr,
+        type: 'in_transit',
+        allowNegative: false,
+      })
+      .onConflictDoUpdate({
+        target: [locations.legalEntityId],
+        targetWhere: sql`${locations.type} = 'in_transit'`,
+        set: { code: input.code, nameAr: input.nameAr },
       })
       .returning();
     return row as Location;

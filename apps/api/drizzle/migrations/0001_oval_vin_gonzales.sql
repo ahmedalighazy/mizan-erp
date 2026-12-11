@@ -1,0 +1,3 @@
+ALTER TABLE "m01_org"."locations" ALTER COLUMN "branch_id" DROP NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX IF NOT EXISTS "locations_one_in_transit_per_entity" ON "m01_org"."locations" USING btree ("legal_entity_id") WHERE "locations"."type" = 'in_transit';--> statement-breakpoint
+ALTER TABLE "m01_org"."locations" ADD CONSTRAINT "locations_branch_required_unless_in_transit" CHECK ("locations"."branch_id" is not null or "locations"."type" = 'in_transit');
