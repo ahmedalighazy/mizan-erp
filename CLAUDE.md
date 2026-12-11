@@ -17,7 +17,7 @@ Before building a module, read its file in `docs/spec/modules/` and the CMN rule
 
 ## Stack
 - Backend: NestJS (TypeScript), modular monolith. One NestJS module per M-module.
-- DB: single PostgreSQL. One schema per module. Money = numeric, never float.
+- DB: single PostgreSQL. One schema per module. Money = numeric, never float (see rule #12 for exact scales).
 - Background jobs: separate worker process, PostgreSQL-backed queue (pg-boss or Graphile Worker). No Redis.
 - Web: React + TypeScript. POS later: same web UI in a desktop shell (Tauri or Electron, D-07) + SQLite.
 - No Flutter before P4.
@@ -34,6 +34,7 @@ Before building a module, read its file in `docs/spec/modules/` and the CMN rule
 9. Documents snapshot party, price, tax and FX rate at posting.
 10. Never call external systems (ETA, banks) inside a DB transaction. The worker does it after commit.
 11. No tax rates, payroll rates or legal deadlines hard-coded. They are effective-dated configuration marked "needs local validation".
+12. Numeric column precision (see `@mizan/shared`'s `NUMERIC_PRECISION`): money columns are `numeric(19,4)`, quantities and unit costs are `numeric(19,6)`, FX rates are `numeric(19,8)`. Round a money value to 2 decimals (half-up) only at a document's or report's printed TOTAL line (`roundForDocumentTotal`) — never inside the ledger (JournalLine, StockMove, ItemCost) before posting it, or repeated postings drift.
 
 ## Phases
 P0 platform → P1 import/wholesale/export (smallest sellable) → P1b POS → P2 → P3 HR/payroll → P4 enterprise.

@@ -9,10 +9,10 @@
 - **Monorepo** (pnpm workspaces): `apps/api` (NestJS), `apps/worker` (NestJS standalone), `apps/web`
   (React + Vite + TypeScript), `packages/shared` (shared types/helpers), `tools/eslint-plugin-mizan-boundaries`
   (the module-boundary lint rule, as its own small package).
-- **`apps/api`**: NestJS app with a `/health` endpoint, a PostgreSQL connection via Drizzle
-  (`src/db/client.ts`), and two throwaway example modules — `modules/sample-a` and `modules/sample-b` —
-  that exist only to prove the skeleton works: each owns its own `pgSchema`, and `sample-a` calls
-  `sample-b`'s public service (never its table) across the module boundary.
+- **`apps/api`**: NestJS app with a `/health` endpoint and a PostgreSQL connection via Drizzle
+  (`src/db/client.ts`). Originally also had two throwaway example modules, `modules/sample-a` and
+  `modules/sample-b`, to prove the skeleton worked end to end — **removed in the review-fixes pass below**
+  once their job was done; see that section for where their purpose lives on.
 - **`apps/worker`**: a NestJS application context (no HTTP) that starts `pg-boss` against the same
   database and registers one example job queue (`example.ping`), demonstrating the "worker as a
   separate process from the same code, no Redis" architecture from `docs/spec/40-architecture.md`.
@@ -125,6 +125,100 @@ including the Docker and integration-test steps, is now verified on this machine
    ```bash
    DATABASE_URL=postgres://mizan:mizan@localhost:5432/mizan pnpm --filter @mizan/api run test:integration
    ```
+
+## Session 1 — review fixes (done)
+
+A code review of Session 1 found 7 issues. All are fixed, each with a test.
+
+1. **Migrations on startup.** Added a one-shot `migrate` service to `docker-compose.yml` (same image as
+   `api`, command `node dist/db/migrate.js`, `restart: "no"`). `api` and `worker` now `depends_on: migrate`
+   with `condition: service_completed_successfully`, in addition to waiting on postgres's healthcheck.
+   The same command (`docker compose up migrate` or `pnpm --filter @mizan/api run db:migrate`) is what a
+   customer upgrade will run later.
+2. **Transaction propagation (CMN-07), the critical one.** Every module used to call `getDb()` directly,
+   so a cross-module call couldn't join the caller's transaction — CMN-07 ("document + stock move +
+   journal entry + outbox = ONE transaction") silently didn't hold once a write crossed a module
+   boundary. Added `apps/api/src/db/context.ts`: an `AsyncLocalStorage`-backed `currentDb()` (returns the
+   active transaction if one is open, else the pool) and `runInTransaction(fn)` (opens one transaction,
+   or joins the existing one if called while already inside one). **Every module's data access must now
+   use `currentDb()`, never `getDb()` directly.** Proven with real test fixtures
+   (`apps/api/test/fixtures/module-a`, `module-b` — test-only, not real modules, not subject to the
+   boundary rule) and an integration test
+   (`apps/api/test/integration/transaction-propagation.integration.spec.ts`): module A opens a
+   transaction, inserts its own row, calls module B's public service (which inserts a row using
+   `currentDb()`), then throws — **module B's row does not exist afterwards.** A third test proves the
+   contrast case (no transaction open → B's row survives A's later throw), so the rollback is shown to
+   come from `runInTransaction`, not luck. A unit test (`src/db/context.spec.ts`) covers the
+   `AsyncLocalStorage` mechanics directly (nesting, fallback to pool) without a database.
+3. **Boundary rule gaps**, both now covered by `tools/eslint-plugin-mizan-boundaries`:
+   - **(a) Raw SQL.** The rule now also inspects `` sql`...` `` tagged templates and `.execute("...")`
+     calls (string or tagged-template argument) for another module's schema name, via a `modules: [{name,
+     schema}]` rule option (wired in `.eslintrc.cjs` as `MIZAN_MODULES` — empty until Session 2 adds
+     real modules, since there's nothing to protect yet).
+   - **(b) Path aliases.** The rule now resolves tsconfig-style path aliases too, via an `aliases:
+     [{prefix, replacement}]` option (wired as `MIZAN_MODULE_ALIASES`, also empty today — the codebase
+     uses only relative imports). An aliased import is resolved the same way a relative one is, then
+     checked by the same "is this the module's public barrel?" logic.
+   - 10 new rule tests cover both (alias-resolved barrel import allowed / deep import blocked; raw SQL
+     naming another module's schema blocked in a tagged template, in `tx.execute(sql\`...\`)`, and in a
+     plain string; own-schema references and unrelated tagged templates never flagged).
+4. **`Money.of(number)` was too permissive.** It only rejected non-finite numbers, so `Money.of(0.1)`
+   silently built a `Decimal` from a JS float that might not be exact. It now accepts a number only if
+   `Number.isSafeInteger(input)` is true; any decimal or out-of-safe-integer-range number throws, with a
+   message pointing at passing a string instead. New tests: `Money.of(100)` / `Money.of(0)` /
+   `Money.of(Number.MAX_SAFE_INTEGER)` succeed; `Money.of(0.1)`, `Money.of(1.5)`, and
+   `Money.of(Number.MAX_SAFE_INTEGER + 2)` all throw.
+5. **CI/pnpm version drift.** Added `"packageManager": "pnpm@11.22.0"` to the root `package.json` (the
+   exact version this machine has) and removed `.github/workflows/ci.yml`'s hard-coded
+   `pnpm/action-setup@v4` `version: 11` — it now reads the version from `packageManager` automatically, so
+   CI and local installs can never silently diverge.
+6. **Removed `sample-a`/`sample-b`.** Deleted both modules, their old migration (`0000_*`), and their old
+   integration test. Regenerated migrations from a clean state — there are no real modules yet, so
+   `apps/api/drizzle/migrations/` now holds only an empty, valid journal (`meta/_journal.json`, `entries:
+   []`) plus a README explaining why, so `db:migrate` has something valid to run until Session 2 adds the
+   first real schema. The pattern the samples demonstrated (own `pgSchema`, public-barrel cross-module
+   calls, row locking) now lives only as: (a) synthetic file paths in the lint rule's own tests, and (b)
+   the real `module-a`/`module-b` fixtures under `apps/api/test/fixtures/` used solely by the transaction
+   integration test above — never under `src/modules`, so they're outside the boundary rule's scope and
+   can't be mistaken for a real module later.
+7. **Numeric precision convention.** Added `packages/shared/src/precision.ts`: `NUMERIC_PRECISION` (money
+   `numeric(19,4)`, quantities/unit costs `numeric(19,6)`, FX rates `numeric(19,8)`) and
+   `roundForDocumentTotal(money)` — the *only* sanctioned place to round money to 2 decimals (half-up);
+   it must never be called before posting a value to the ledger. Documented as CLAUDE.md rule #12, with
+   the reasoning (quantities/FX need the extra precision because they're multiplied/divided repeatedly
+   before becoming money; rounding early would drift the ledger across many postings).
+
+**Two more real bugs found and fixed while actually re-running `docker compose up` after these changes**
+(not asked for by the review, but caught by verifying rather than assuming):
+- Pinning `pnpm@11.22.0` via `packageManager` (fix #5) made `corepack enable` inside the Docker build
+  install that exact pnpm version — which requires Node ≥ 22.13. The Dockerfiles were still on
+  `node:20-slim`. Bumped both to `node:22-slim` (and root `package.json`'s `engines.node` to `>=22.13`,
+  and CI's `actions/setup-node` to `node-version: 22`) to match.
+- After that, pnpm's post-`COPY . .` dependency-drift check tried to interactively confirm purging
+  `node_modules` and aborted with no TTY in the Docker build. Added `ENV CI=true` to both Dockerfiles'
+  build stage (pnpm's own documented fix for this).
+
+### Test results (all run on this machine, including Docker)
+
+```
+pnpm run lint     → 0 errors, 0 warnings (all 6 workspace projects)
+pnpm run test     → 5/5 workspace packages passed, 41 tests total:
+  packages/shared                        14 passed  (Money incl. safe-integer guard; numeric precision)
+  apps/web                                3 passed  (i18n: AR/EN translations, RTL/LTR mapping, toggle)
+  tools/eslint-plugin-mizan-boundaries   17 passed  (import boundary, path-alias resolution, raw-SQL schema checks)
+  apps/worker                             2 passed  (BossService starts safely without DATABASE_URL)
+  apps/api                                5 passed  (health check; AsyncLocalStorage transaction context)
+
+pnpm --filter @mizan/{shared,api,worker,web} run build   → all OK
+
+docker compose up -d --build   → migrate (exit 0, "Migrations applied."), postgres (healthy), api, worker
+curl localhost:3000/health     → {"status":"ok"}
+
+pnpm --filter @mizan/api run test:integration (DATABASE_URL -> dockerized postgres) → 3/3 passed:
+  ✓ commits both modules' writes together when the transaction succeeds
+  ✓ rolls back module B's row too when module A throws after calling module B   <- the review's required test
+  ✓ without a transaction, module B's write survives A's later throw (contrast case)
+```
 
 ### Next session (Session 2, per PROMPTS.md)
 

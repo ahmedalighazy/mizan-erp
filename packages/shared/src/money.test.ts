@@ -42,6 +42,21 @@ describe('Money', () => {
     expect(() => Money.of('10').divide(0)).toThrow(/division by zero/);
   });
 
+  it('accepts a safe-integer number', () => {
+    expect(Money.of(100).toString()).toBe('100');
+    expect(Money.of(0).toString()).toBe('0');
+    expect(Money.of(Number.MAX_SAFE_INTEGER).toString()).toBe(String(Number.MAX_SAFE_INTEGER));
+  });
+
+  it('rejects a non-integer number — decimals must be passed as a string', () => {
+    expect(() => Money.of(0.1)).toThrow(/safe integer/);
+    expect(() => Money.of(1.5)).toThrow(/safe integer/);
+  });
+
+  it('rejects a number outside the safe-integer range', () => {
+    expect(() => Money.of(Number.MAX_SAFE_INTEGER + 2)).toThrow(/safe integer/);
+  });
+
   it('rejects non-finite numbers', () => {
     expect(() => Money.of(Number.NaN)).toThrow();
     expect(() => Money.of(Number.POSITIVE_INFINITY)).toThrow();

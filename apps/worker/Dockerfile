@@ -1,5 +1,8 @@
-FROM node:20-slim AS build
+FROM node:22-slim AS build
 WORKDIR /repo
+# Non-interactive build: without this, pnpm's post-COPY dependency check
+# tries to prompt for confirmation and aborts with no TTY available.
+ENV CI=true
 RUN corepack enable
 COPY pnpm-workspace.yaml package.json pnpm-lock.yaml ./
 COPY packages/shared/package.json packages/shared/package.json
@@ -12,7 +15,7 @@ COPY . .
 RUN pnpm --filter @mizan/shared run build
 RUN pnpm --filter @mizan/worker run build
 
-FROM node:20-slim AS runtime
+FROM node:22-slim AS runtime
 WORKDIR /repo
 ENV NODE_ENV=production
 RUN corepack enable

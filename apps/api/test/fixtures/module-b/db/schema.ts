@@ -1,8 +1,8 @@
 import { pgSchema, serial, text } from 'drizzle-orm/pg-core';
 
-export const sampleBSchema = pgSchema('sample_b');
+export const moduleBSchema = pgSchema('fixture_module_b');
 
-export const sampleBWidgets = sampleBSchema.table('widgets', {
+export const moduleBEntries = moduleBSchema.table('entries', {
   id: serial('id').primaryKey(),
   label: text('label').notNull(),
 });

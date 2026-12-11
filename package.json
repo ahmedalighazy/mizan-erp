@@ -2,8 +2,9 @@
   "name": "mizan-erp",
   "private": true,
   "version": "0.0.0",
+  "packageManager": "pnpm@11.22.0",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "scripts": {
     "lint": "eslint . --ext .ts,.tsx",

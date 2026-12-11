@@ -18,6 +18,22 @@ services:
       timeout: 5s
       retries: 10
 
+  # One-shot: applies Drizzle migrations, then exits. api/worker wait for it
+  # to finish successfully before they start, so the schema is always
+  # up to date before any app code runs — on a fresh install and, later,
+  # on a customer upgrade (`docker compose up migrate` runs the same step).
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: "no"
+    environment:
+      DATABASE_URL: postgres://mizan:mizan@postgres:5432/mizan
+    command: ["node", "dist/db/migrate.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   api:
     build:
       context: .
@@ -31,6 +47,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   worker:
     build:
@@ -42,6 +60,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   mizan_postgres_data:

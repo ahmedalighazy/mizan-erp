@@ -17,8 +17,17 @@ export class Money {
 
   static of(input: MoneyInput): Money {
     if (input instanceof Money) return new Money(input.value);
-    if (typeof input === 'number' && !Number.isFinite(input)) {
-      throw new Error('Money.of received a non-finite number');
+    if (typeof input === 'number') {
+      // A JS number can only exactly represent a limited range of integers;
+      // anything else (0.1, 1e21, NaN, Infinity) risks the exact float
+      // precision loss this class exists to avoid. Decimal values must come
+      // in as a string (e.g. "12.50"), which Decimal.js parses exactly.
+      if (!Number.isSafeInteger(input)) {
+        throw new Error(
+          `Money.of only accepts a safe integer as a number (got ${input}). ` +
+            'Pass a string instead for any decimal or out-of-range value (e.g. "12.50").',
+        );
+      }
     }
     return new Money(new Decimal(input));
   }
