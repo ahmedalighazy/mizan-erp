@@ -75,13 +75,24 @@ Manual smoke test: `node dist/main.js` in apps/api, then `curl localhost:3000/he
 
 npx drizzle-kit generate (apps/api) → generated apps/api/drizzle/migrations/0000_*.sql correctly
   (CREATE SCHEMA sample_a / sample_b + their tables)
+
+docker compose up -d               → postgres (healthy), api, worker all started
+curl localhost:3000/health         → {"status":"ok"}
+pnpm --filter @mizan/api run test:integration (DATABASE_URL -> dockerized postgres)
+  → 3/3 passed (real insert/read, SELECT...FOR UPDATE + transaction, cross-module call via sample-b)
 ```
 
-**Not run on this machine: `docker compose up`, and `apps/api`'s integration test suite
-(`test:integration`, which needs a real PostgreSQL).** Docker is not installed in this dev environment.
-The `docker-compose.yml` was checked for structural/YAML sanity but not actually started. **Please run
-`docker compose up` and `pnpm --filter @mizan/api run test:integration` yourself** (steps below) and tell
-me if anything fails — that's the one part of Session 1's "done when" criteria I could not verify myself.
+**Found and fixed one real bug while verifying this:** `docker compose up` initially failed —
+`apps/api/Dockerfile` and `apps/worker/Dockerfile` copied `pnpm-workspace.yaml` and `package.json` into
+the build stage but never `pnpm-lock.yaml`, so `pnpm install --frozen-lockfile` had nothing to verify
+against and errored with `ERR_PNPM_NO_LOCKFILE`. Fixed by adding `pnpm-lock.yaml` to that `COPY` line in
+both Dockerfiles (commit `7fcdc82`). After the fix, `docker compose up -d` builds and starts all three
+services cleanly, as shown above.
+
+Docker Desktop was not installed on this machine at the start of this session; it has since been
+installed (via Homebrew, `brew install --cask docker-desktop`) and confirmed running. Everything above,
+including the Docker and integration-test steps, is now verified on this machine — nothing from Session
+1's "done when" criteria is still unverified.
 
 ### How to run it on your machine
 
