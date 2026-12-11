@@ -1,0 +1,43 @@
+code,name_ar,name_en,type,parent,is_control,currency_mode,note
+1,الأصول,Assets,asset,,false,any,
+11,النقدية وما في حكمها,Cash and equivalents,asset,1,false,any,
+1101,البنك - جنيه,Bank EGP,asset,11,false,EGP,
+1102,البنك - دولار,Bank USD,asset,11,false,USD,يُعاد تقييمه آخر الشهر
+1103,نقدية أدراج الكاشير,POS drawer cash,asset,11,true,EGP,يتحرك من الورديات فقط (M11)
+1104,خزنة الفرع,Branch safe,asset,11,false,EGP,
+1105,وسيط البطاقات,Card clearing,asset,11,true,EGP,يُقفل بتسوية البنك (M21)
+12,العملاء والمدينون,Receivables,asset,1,false,any,
+1201,العملاء,Accounts receivable,asset,12,true,any,بعملة المستند + بُعد الطرف (M19)
+1203,أوراق القبض (شيكات مؤجلة),Post-dated cheques receivable,asset,12,true,any,
+1204,سلف الموظفين,Employee advances,asset,12,false,EGP,
+1205,دفعات مقدمة للموردين,Supplier advances,asset,12,true,any,
+13,المخزون,Inventory,asset,1,false,EGP,
+1301,المخزون,Inventory,asset,13,true,EGP,= تقرير تقييم المخزون دائمًا (M16)
+1302,مخزون في الطريق (تحويلات),Inventory in transit,asset,13,true,EGP,
+14,أرصدة مدينة أخرى,Other debit balances,asset,1,false,any,
+1401,ضريبة القيمة المضافة - مدخلات,Input VAT,asset,14,true,EGP,[تحقق محلي]
+2,الالتزامات,Liabilities,liability,,false,any,
+21,الموردون والدائنون,Payables,liability,2,false,any,
+2101,الموردون,Accounts payable,liability,21,true,any,بعملة المستند + بُعد الطرف (M20)
+2102,بضاعة مستلمة لم تُفوتر,GRNI,liability,21,true,EGP,
+2103,الجمارك والمخلص الجمركي,Customs and clearing payable,liability,21,false,EGP,
+2104,دفعات مقدمة من العملاء,Customer advances,liability,21,true,any,
+22,ضرائب مستحقة,Taxes payable,liability,2,false,EGP,
+2201,ضريبة القيمة المضافة - مخرجات,Output VAT,liability,22,true,EGP,[تحقق محلي]
+2202,ضريبة الخصم من المنبع,Withholding tax payable,liability,22,false,EGP,[تحقق محلي]
+3,حقوق الملكية,Equity,equity,,false,EGP,
+3101,رأس المال,Share capital,equity,3,false,EGP,
+3201,الأرباح المحتجزة,Retained earnings,equity,3,false,EGP,
+3901,حساب وسيط الأرصدة الافتتاحية,Opening balance suspense,equity,3,true,EGP,لازم يكون صفر قبل التشغيل (M32)
+4,الإيرادات,Revenue,revenue,,false,EGP,
+4101,المبيعات المحلية,Local sales,revenue,4,false,EGP,
+4102,مبيعات التصدير,Export sales,revenue,4,false,EGP,
+4103,مردودات المبيعات,Sales returns,revenue,4,false,EGP,رصيدها مدين
+5,التكاليف والمصروفات,Costs and expenses,expense,,false,EGP,
+5101,تكلفة المبيعات,Cost of goods sold,expense,5,false,EGP,
+5201,فروق عملة محققة,Realized FX gain/loss,expense,5,false,EGP,
+5202,فروق عملة غير محققة,Unrealized FX gain/loss,expense,5,false,EGP,تُعكس أول الشهر التالي
+5301,عجز نقدية الكاشير,Cash shortage,expense,5,false,EGP,
+5302,مصروفات وعمولات بنكية,Bank charges,expense,5,false,EGP,
+5303,خسائر مخزون,Inventory losses,expense,5,false,EGP,
+5304,عمولات البطاقات,Card fees,expense,5,false,EGP,

@@ -1,0 +1,159 @@
+# قواعد القيود المؤقتة (D-08)
+# مؤقتة لحد ما المحاسب يعتمدها. تغييرها = تعديل في الملف ده، مش في الكود.
+#
+# كل حدث (event) بيطلع من موديول، والمحرك في M18 بيحوله لقيد.
+# amount: اسم حقل في بيانات الحدث (payload). كل المبالغ بالجنيه (العملة الوظيفية).
+# side: debit (مدين) أو credit (دائن).
+# side: auto  => لو المبلغ موجب يبقى مدين، لو سالب يبقى دائن بالقيمة المطلقة.
+# skip_if_zero: السطر ميتكتبش لو المبلغ صفر.
+# القيد لازم يتوازن، وإلا الترحيل كله يترفض.
+# مفتاح منع التكرار: (source_type, source_id, event) - CMN-07.
+
+version: 1
+status: draft            # draft لحد موافقة المحاسب، بعدها approved
+functional_currency: EGP
+
+rules:
+
+  # ---------- المبيعات والذمم (M06, M19) ----------
+  sales.delivery.posted:            # إذن تسليم: تكلفة البضاعة
+    lines:
+      - { account: "5101", side: debit,  amount: cost }
+      - { account: "1301", side: credit, amount: cost }
+
+  sales.invoice.posted:             # فاتورة بيع محلي أو تصدير
+    lines:
+      - { account: "1201", side: debit,  amount: total }
+      - { account: "{revenue_account}", side: credit, amount: net }   # 4101 محلي، 4102 تصدير
+      - { account: "2201", side: credit, amount: vat, skip_if_zero: true }
+
+  sales.credit_note.posted:         # إشعار دائن (مرتجع أو خصم)
+    lines:
+      - { account: "4103", side: debit,  amount: net }
+      - { account: "2201", side: debit,  amount: vat, skip_if_zero: true }
+      - { account: "1201", side: credit, amount: total }
+
+  sales.debit_note.posted:          # إشعار مدين (تصحيح سعر لأعلى)
+    lines:
+      - { account: "1201", side: debit,  amount: total }
+      - { account: "4101", side: credit, amount: net }
+      - { account: "2201", side: credit, amount: vat, skip_if_zero: true }
+
+  sales.return_receipt.posted:      # استلام بضاعة مرتجعة
+    lines:
+      - { account: "1301", side: debit,  amount: cost }
+      - { account: "5101", side: credit, amount: cost }
+
+  ar.receipt.posted:                # تحصيل من عميل
+    # carrying = قيمة الفواتير المخصصة بسعرها التاريخي
+    # fx_diff  = carrying - received  (موجب = خسارة، سالب = ربح)
+    lines:
+      - { account: "{bank_account}", side: debit, amount: received }
+      - { account: "1201", side: credit, amount: carrying }
+      - { account: "5201", side: auto,  amount: fx_diff, skip_if_zero: true }
+
+  # ---------- المشتريات والموردين (M14, M20) ----------
+  purchase.grn.posted:              # إذن استلام
+    lines:
+      - { account: "1301", side: debit,  amount: value }
+      - { account: "2102", side: credit, amount: value }
+
+  ap.supplier_invoice.posted:       # فاتورة مورد بعد المطابقة
+    # variance = فرق السعر عن إذن الاستلام، يتقسم بين المتبقي والمباع
+    lines:
+      - { account: "2102", side: debit,  amount: grn_value }
+      - { account: "1301", side: auto,   amount: variance_on_hand, skip_if_zero: true }
+      - { account: "5101", side: auto,   amount: variance_sold, skip_if_zero: true }
+      - { account: "1401", side: debit,  amount: vat, skip_if_zero: true }
+      - { account: "2101", side: credit, amount: total }
+
+  purchase.landed_cost.posted:      # مستند التكلفة الواصلة (جمارك، شحن، تخليص)
+    lines:
+      - { account: "1301", side: debit,  amount: on_hand_share }
+      - { account: "5101", side: debit,  amount: sold_share, skip_if_zero: true }
+      - { account: "2103", side: credit, amount: total }
+
+  purchase.import_vat.posted:       # ضريبة الاستيراد القابلة للاسترداد - مش تكلفة
+    lines:
+      - { account: "1401", side: debit,  amount: vat }
+      - { account: "2103", side: credit, amount: vat }
+
+  ap.payment.posted:                # سداد لمورد
+    # fx_diff = paid - carrying  (موجب = خسارة، سالب = ربح)
+    lines:
+      - { account: "2101", side: debit,  amount: carrying }
+      - { account: "5201", side: auto,   amount: fx_diff, skip_if_zero: true }
+      - { account: "{bank_account}", side: credit, amount: paid }
+
+  # ---------- المخزون (M16) ----------
+  inventory.transfer.shipped:
+    lines:
+      - { account: "1302", side: debit,  amount: cost }
+      - { account: "1301", side: credit, amount: cost }
+
+  inventory.transfer.received:
+    lines:
+      - { account: "1301", side: debit,  amount: cost }
+      - { account: "1302", side: credit, amount: cost }
+
+  inventory.transfer.lost:
+    lines:
+      - { account: "5303", side: debit,  amount: cost }
+      - { account: "1302", side: credit, amount: cost }
+
+  inventory.adjustment.posted:      # جرد: موجب = زيادة، سالب = عجز
+    lines:
+      - { account: "1301", side: auto, amount: value }
+      - { account: "5303", side: auto, amount: negated_value }
+
+  # ---------- الكاشير والخزينة (M11, M21) - P1b ----------
+  pos.shift.opened:                 # عهدة الدرج من خزنة الفرع
+    lines:
+      - { account: "1103", side: debit,  amount: float }
+      - { account: "1104", side: credit, amount: float }
+
+  pos.shift.closed:                 # قيد ملخص للوردية كلها
+    lines:
+      - { account: "1103", side: debit,  amount: cash_sales, skip_if_zero: true }
+      - { account: "1105", side: debit,  amount: card_sales_net, skip_if_zero: true }   # بطاقات - استرداد بطاقات
+      - { account: "4103", side: debit,  amount: returns_net, skip_if_zero: true }
+      - { account: "2201", side: debit,  amount: returns_vat, skip_if_zero: true }
+      - { account: "4101", side: credit, amount: sales_net }
+      - { account: "2201", side: credit, amount: sales_vat }
+      - { account: "1103", side: credit, amount: cash_refunds, skip_if_zero: true }
+      - { account: "5101", side: debit,  amount: cogs_net }
+      - { account: "1301", side: credit, amount: cogs_net }
+      - { account: "5301", side: debit,  amount: shortage, skip_if_zero: true }
+      - { account: "1103", side: credit, amount: shortage, skip_if_zero: true }
+      - { account: "1103", side: debit,  amount: overage, skip_if_zero: true }
+      - { account: "5301", side: credit, amount: overage, skip_if_zero: true }
+
+  treasury.drawer_deposit.posted:   # توريد من الدرج للخزنة
+    lines:
+      - { account: "1104", side: debit,  amount: amount }
+      - { account: "1103", side: credit, amount: amount }
+
+  treasury.card_settlement.posted:  # تسوية البطاقات من البنك
+    lines:
+      - { account: "1101", side: debit,  amount: received }
+      - { account: "5304", side: debit,  amount: fees, skip_if_zero: true }
+      - { account: "1105", side: credit, amount: cleared }
+
+  treasury.bank_charge.posted:
+    lines:
+      - { account: "5302", side: debit,  amount: amount }
+      - { account: "{bank_account}", side: credit, amount: amount }
+
+  # ---------- الإقفال (M18, M25) ----------
+  period.fx_revaluation.posted:     # إعادة تقييم آخر الشهر، تُعكس آليًا أول الشهر التالي
+    auto_reverse: next_period_first_day
+    per_account: true               # سطر لكل حساب بعملة أجنبية
+    lines:
+      - { account: "{revalued_account}", side: auto, amount: difference }
+      - { account: "5202", side: auto, amount: negated_difference }
+
+  # ---------- الأرصدة الافتتاحية (M32) ----------
+  opening.balance.posted:
+    lines:
+      - { account: "{account}", side: auto, amount: balance }
+      - { account: "3901", side: auto, amount: negated_balance }

@@ -1,0 +1,252 @@
+# سيناريوهات اختبار القبول - أرقام محسوبة يدويًا من القسم 3 في المستند.
+# كل سيناريو يبدأ من قاعدة نظيفة فيها seed/fake_company.yaml فقط.
+# expect: الأرصدة بالجنيه. مدين = موجب، دائن = سالب.
+# كل قيد في أي سيناريو لازم يكون متوازن (مجموع المدين = مجموع الدائن).
+# الأرقام توضيحية، والضريبة 14% للأمثلة فقط [تحقق محلي].
+
+scenarios:
+
+  # =====================================================================
+  - id: FLOW-10
+    title: شحنة استيراد بتكلفة واصلة + بيع محلي قبل وصول التكاليف + تصدير بالدولار
+    phase: P1
+    priority: 1          # أول اختبار يتبني
+    steps:
+      - { action: set_fx_rate, currency: USD, date: 2026-01-05, rate: 48 }
+      - action: purchase_order
+        ref: PO-1
+        supplier: SUP-001
+        currency: USD
+        lines: [ { item: ITM-001, qty: 1000, unit_price: 20 } ]       # 20,000 USD
+      - { action: goods_receipt, ref: GRN-1, po: PO-1, location: CAI-MAIN, date: 2026-01-05, lines: [ { item: ITM-001, qty: 1000 } ] }
+      - { action: supplier_invoice, ref: SINV-1, po: PO-1, date: 2026-01-05, currency: USD, lines: [ { item: ITM-001, qty: 1000, unit_price: 20 } ], vat: 0 }
+      - action: sales_invoice           # بيع محلي قبل وصول فواتير الجمارك
+        ref: INV-1
+        customer: CUS-001
+        date: 2026-01-10
+        location: CAI-MAIN
+        lines: [ { item: ITM-001, qty: 200, unit_price: 1500 } ]      # 300,000 + 42,000 ضريبة
+      - action: import_vat
+        ref: IVAT-1
+        shipment: PO-1
+        date: 2026-01-12
+        amount: 147840                  # (960,000 + 96,000) × 14%
+      - action: landed_cost
+        ref: LC-1
+        shipment: PO-1
+        date: 2026-01-12
+        allocation: by_quantity
+        charges:
+          - { type: customs, supplier: SUP-003, amount: 96000 }
+          - { type: freight_clearing, supplier: SUP-003, amount: 44000 }
+      - { action: set_fx_rate, currency: USD, date: 2026-01-20, rate: 49 }
+      - { action: supplier_payment, ref: PAY-1, supplier: SUP-001, bank: BNK-USD, date: 2026-01-20, amount_usd: 20000, allocate_to: [SINV-1] }
+      - action: sales_invoice           # تصدير
+        ref: INV-2
+        customer: CUS-002
+        date: 2026-01-20
+        currency: USD
+        export: true
+        location: CAI-MAIN
+        lines: [ { item: ITM-001, qty: 300, unit_price: 70 } ]        # 21,000 USD
+      - { action: set_fx_rate, currency: USD, date: 2026-01-28, rate: 49.5 }
+      - { action: customer_receipt, ref: RCV-1, customer: CUS-002, bank: BNK-USD, date: 2026-01-28, amount_usd: 21000, allocate_to: [INV-2] }
+    expect:
+      item_cost:
+        - { item: ITM-001, after_step: GRN-1, avg_cost: 960 }
+        - { item: ITM-001, after_step: LC-1,  avg_cost: 1100 }       # (960,000 − 192,000 + 112,000) ÷ 800
+        - { item: ITM-001, after_step: PAY-1, avg_cost: 1100 }       # فروق العملة مش تكلفة
+        - { item: ITM-001, final: true, qty: 500, avg_cost: 1100, value: 550000 }
+      journal:
+        - { source: LC-1, lines: [ { account: "1301", debit: 112000 }, { account: "5101", debit: 28000 }, { account: "2103", credit: 140000 } ] }
+        - { source: PAY-1, lines: [ { account: "2101", debit: 960000 }, { account: "5201", debit: 20000 }, { account: "1102", credit: 980000 } ] }
+        - { source: RCV-1, lines: [ { account: "1102", debit: 1039500 }, { account: "1201", credit: 1029000 }, { account: "5201", credit: 10500 } ] }
+      balances:
+        "1301": 550000                  # = تقرير تقييم المخزون
+        "2102": 0
+        "2101": 0
+        "1201": 342000                  # فاتورة البيع المحلي لم تُحصّل بعد
+        "1401": 147840
+        "2103": -287840                 # 140,000 + 147,840 مستحقة للمخلص/الجمارك
+        "2201": -42000
+        "4101": -300000
+        "4102": -1029000
+        "5101": 550000                  # 192,000 + 28,000 + 330,000
+        "5201": 9500                    # خسارة 20,000 − ربح 10,500
+        "1102": 59500                   # −980,000 + 1,039,500
+      invariants:
+        - inventory_valuation_equals_gl: "1301"
+        - all_journals_balanced
+
+  # =====================================================================
+  - id: FLOW-04
+    title: شراء محلي باستلام جزئي وفرق سعر في فاتورة المورد ومطابقة ثلاثية
+    phase: P1
+    priority: 2
+    config: { price_tolerance_pct: 1 }
+    steps:
+      - { action: purchase_order, ref: PO-2, supplier: SUP-002, currency: EGP, lines: [ { item: ITM-002, qty: 200, unit_price: 100 } ] }
+      - { action: goods_receipt, ref: GRN-2, po: PO-2, location: CAI-MAIN, lines: [ { item: ITM-002, qty: 150 } ] }
+      - { action: supplier_invoice, ref: SINV-2, po: PO-2, lines: [ { item: ITM-002, qty: 150, unit_price: 102 } ], vat_rate: 0.14 }
+      - { action: assert_status, doc: SINV-2, status: held_for_match }   # فرق 2% > السماح 1%
+      - { action: approve_variance, doc: SINV-2, by: accountant }
+      - { action: supplier_payment, ref: PAY-2, supplier: SUP-002, bank: BNK-EGP, amount: 17442, allocate_to: [SINV-2] }
+    expect:
+      journal:
+        - { source: GRN-2, lines: [ { account: "1301", debit: 15000 }, { account: "2102", credit: 15000 } ] }
+        - { source: SINV-2, lines: [ { account: "2102", debit: 15000 }, { account: "1301", debit: 300 }, { account: "1401", debit: 2142 }, { account: "2101", credit: 17442 } ] }
+      item_cost: [ { item: ITM-002, final: true, qty: 150, avg_cost: 102 } ]
+      balances: { "2102": 0, "2101": 0, "1301": 15300, "1401": 2142, "1101": -17442 }
+      documents: [ { ref: PO-2, open_qty: 50 } ]
+    negative:
+      - { action: supplier_invoice, po: PO-2, lines: [ { item: ITM-002, qty: 200, unit_price: 100 } ], expect: held_for_match, reason: qty_exceeds_received }
+      - { action: supplier_invoice, supplier_doc_no: "same-as-SINV-2", expect: rejected, reason: duplicate_supplier_invoice }
+      - { action: supplier_payment, allocate_to: [held_invoice], expect: rejected }
+
+  # =====================================================================
+  - id: FLOW-03
+    title: أمر بيع ← تسليم جزئي ← فاتورة ← تحصيل جزئي ← إشعار دائن
+    phase: P1
+    priority: 3
+    setup:
+      - { action: opening_stock, item: ITM-003, location: CAI-MAIN, qty: 100, unit_cost: 300 }
+    steps:
+      - { action: sales_order, ref: SO-1, customer: CUS-001, lines: [ { item: ITM-003, qty: 100, unit_price: 500 } ] }
+      - { action: delivery, ref: DN-1, so: SO-1, location: CAI-MAIN, lines: [ { item: ITM-003, qty: 60 } ] }
+      - { action: sales_invoice, ref: INV-3, so: SO-1, deliveries: [DN-1], vat_rate: 0.14 }
+      - { action: customer_receipt, ref: RCV-2, customer: CUS-001, bank: BNK-EGP, amount: 20000, allocate_to: [INV-3] }
+      - { action: sales_return, ref: RET-1, invoice: INV-3, location: CAI-DMG, lines: [ { item: ITM-003, qty: 5 } ] }
+      - { action: credit_note, ref: CN-1, invoice: INV-3, returns: [RET-1] }
+    expect:
+      journal:
+        - { source: DN-1, lines: [ { account: "5101", debit: 18000 }, { account: "1301", credit: 18000 } ] }
+        - { source: INV-3, lines: [ { account: "1201", debit: 34200 }, { account: "4101", credit: 30000 }, { account: "2201", credit: 4200 } ] }
+        - { source: CN-1, lines: [ { account: "4103", debit: 2500 }, { account: "2201", debit: 350 }, { account: "1201", credit: 2850 } ] }
+        - { source: RET-1, lines: [ { account: "1301", debit: 1500 }, { account: "5101", credit: 1500 } ] }
+      balances: { "1201": 11350, "5101": 16500, "2201": -3850 }
+      stock: [ { item: ITM-003, location: CAI-DMG, qty: 5 }, { item: ITM-003, location: CAI-MAIN, qty: 40 } ]
+      documents: [ { ref: SO-1, open_qty: 40 }, { ref: INV-3, status: partially_paid, open_amount: 11350 } ]
+    negative:
+      - { action: sales_invoice, so: SO-1, qty: 70, expect: rejected, reason: invoice_exceeds_delivered }
+      - { action: credit_note, invoice: INV-3, qty: 61, expect: rejected, reason: exceeds_invoiced }
+
+  # =====================================================================
+  - id: FLOW-05
+    title: تحويل بين فرعين استُلم جزئيًا والباقي فُقد
+    phase: P1
+    setup:
+      - { action: opening_stock, item: ITM-004, location: CAI-MAIN, qty: 100, unit_cost: 80 }
+    steps:
+      - { action: transfer_ship, ref: TR-1, from: CAI-MAIN, to: ALX-MAIN, lines: [ { item: ITM-004, qty: 100 } ] }
+      - { action: transfer_receive, ref: TRR-1, transfer: TR-1, lines: [ { item: ITM-004, qty: 90 } ] }
+      - { action: transfer_close_lost, ref: TRL-1, transfer: TR-1, qty: 10 }
+    expect:
+      stock: [ { item: ITM-004, location: CAI-MAIN, qty: 0 }, { item: ITM-004, location: ALX-MAIN, qty: 90 }, { item: ITM-004, location: TRANSIT, qty: 0 } ]
+      balances: { "1302": 0, "5303": 800, "1301": 7200 }
+      item_cost: [ { item: ITM-004, final: true, avg_cost: 80 } ]     # التحويل مايغيرش المتوسط
+    negative:
+      - { action: transfer_receive, transfer: TR-1, qty: 101, expect: rejected, reason: exceeds_shipped }
+
+  # =====================================================================
+  - id: FLOW-09
+    title: مطابقة بنك + إقفال الشهر + منع الترحيل في شهر مقفول + تصحيح بإشعار مدين
+    phase: P1
+    setup:
+      - { action: opening_balance, account: "1101", amount: 512500 }
+      - { action: opening_balance, account: "3101", amount: -512500 }
+      - { action: opening_stock, item: ITM-002, location: CAI-MAIN, qty: 10, unit_cost: 600 }
+      - { action: sales_invoice, ref: INV-OCT-1, customer: CUS-001, date: 2026-10-10, location: CAI-MAIN, lines: [ { item: ITM-002, qty: 10, unit_price: 1000 } ], vat_rate: 0.14 }   # كان المفروض 1,100
+    steps:
+      - { action: bank_deposit, ref: DEP-1, bank: BNK-EGP, amount: 3000, date: 2026-10-31 }   # الدفتر 515,500، والإيداع لسه مظهرش في الكشف
+      - action: bank_statement_import
+        bank: BNK-EGP
+        closing_balance: 512000                                   # 512,500 − عمولات 500
+        lines: [ { date: 2026-10-31, description: عمولات, amount: -500 } ]
+      - { action: bank_charge, ref: BCH-1, bank: BNK-EGP, amount: 500, date: 2026-10-31 }
+      - { action: bank_reconcile, bank: BNK-EGP, period: 2026-10 }
+      - { action: close_period, entity: NILE-01, period: 2026-10 }
+      - { action: debit_note, ref: DBN-1, original_invoice: INV-OCT-1, date: 2026-11-03, net: 1000, vat: 140 }
+    expect:
+      reconciliation:
+        bank_book: 515000                                         # 515,500 − 500
+        statement: 512000
+        reconciling_items: [ { ref: DEP-1, type: deposit_in_transit, amount: 3000 } ]
+        status: reconciled                                        # 512,000 + 3,000 = 515,000
+      journal:
+        - { source: BCH-1, lines: [ { account: "5302", debit: 500 }, { account: "1101", credit: 500 } ] }
+        - { source: DBN-1, lines: [ { account: "1201", debit: 1140 }, { account: "4101", credit: 1000 }, { account: "2201", credit: 140 } ] }
+      periods: [ { period: 2026-10, status: closed } ]
+    negative:
+      - { action: any_posting, date: 2026-10-15, expect: rejected, reason: period_closed }
+      - { action: close_period, period: 2026-11, before: 2026-10, expect: rejected, reason: out_of_sequence }
+      - { action: close_period, with_inventory_gl_difference: 500, override: true, expect: rejected, reason: not_overridable }
+
+  # =====================================================================
+  - id: FLOW-OPEN
+    title: أرصدة افتتاحية - الحساب الوسيط لازم يصفّر
+    phase: P1
+    steps:
+      - { action: opening_trial_balance, lines: [ { account: "1201", amount: 2400000 }, { account: "1301", amount: 3100000 }, { account: "3101", amount: -5500000 } ] }
+      - { action: opening_open_items, type: ar, total: 2400000 }
+      - { action: opening_stock_file, total_value: 3100000 }
+    expect:
+      balances: { "3901": 0, "1201": 2400000, "1301": 3100000 }
+      go_live_allowed: true
+    negative:
+      - { action: opening_open_items, type: ar, total: 2380000, expect: { "3901": 20000, go_live_allowed: false } }
+      - { action: opening_stock_file, row_without_cost: true, expect: { imported_rows: 0 } }    # كل أو لا شيء
+
+  # =====================================================================
+  - id: FLOW-01
+    title: بيع POS بدفع مختلط + مرتجع جزئي للبطاقة + إغلاق أعمى بعجز
+    phase: P1b
+    setup:
+      - { action: opening_balance, account: "1104", amount: 2000 }
+      - { action: opening_balance, account: "3101", amount: -2000 }
+    steps:
+      - { action: shift_open, ref: SH-1, location: CAI-POS, user: cashier1, float: 500 }
+      - { action: pos_sale, ref: R-1, shift: SH-1, total_incl_vat: 1140, net: 1000, vat: 140, cost: 600, payments: [ { method: cash, amount: 400 }, { method: card, amount: 740 } ] }
+      - { action: pos_return, ref: R-2, shift: SH-1, original: R-1, total_incl_vat: 228, net: 200, vat: 28, cost: 120, refund_to: card }
+      - { action: shift_close, shift: SH-1, counted_cash: 890 }
+      - { action: drawer_deposit, shift: SH-1, amount: 390 }
+    expect:
+      shift: { expected_cash: 900, counted: 890, shortage: 10 }
+      journal:
+        - source: SH-1-close
+          lines:
+            - { account: "1103", debit: 400 }
+            - { account: "1105", debit: 512 }
+            - { account: "4103", debit: 200 }
+            - { account: "2201", debit: 28 }
+            - { account: "4101", credit: 1000 }
+            - { account: "2201", credit: 140 }
+            - { account: "5101", debit: 480 }
+            - { account: "1301", credit: 480 }
+            - { account: "5301", debit: 10 }
+            - { account: "1103", credit: 10 }
+          totals: { debit: 1630, credit: 1630 }
+      balances: { "1103": 500, "1104": 1890, "1105": 512 }
+    negative:
+      - { action: shift_close, with_pending_receipt: true, expect: rejected }
+
+  # =====================================================================
+  - id: FLOW-02
+    title: بيع دون اتصال + مزامنة مكررة + رصيد سالب في موقع POS
+    phase: P1b
+    setup:
+      - { action: opening_stock, item: ITM-003, location: CAI-POS, qty: 1, unit_cost: 300 }
+      - { action: pos_sale_online, device: D1, item: ITM-003, qty: 1 }     # آخر قطعة
+    steps:
+      - { action: pos_sale_offline, device: D3, receipt_uuid: "u-451", series_no: D3-000451, item: ITM-003, qty: 2, unit_price: 570, payment: cash }
+      - { action: sync, device: D3 }
+      - { action: sync, device: D3, resend: ["u-451"] }      # الرد الأول ضاع
+    expect:
+      receipts: { device: D3, count: 1 }
+      stock_moves: { receipt: "u-451", count: 1 }
+      postings: { source: "u-451", count: 1 }
+      stock: [ { item: ITM-003, location: CAI-POS, qty: -2 } ]
+      exceptions: [ { type: negative_stock, item: ITM-003, location: CAI-POS } ]
+    negative:
+      - { action: pos_sale_offline, payment: card, expect: blocked }        # D-05: نقدي فقط
+      - { action: pos_sale_offline, hours_since_last_sync: 21, expect: blocked }
+      - { action: stock_issue, location: CAI-MAIN, qty_more_than_balance: true, expect: rejected }   # السالب في POS فقط

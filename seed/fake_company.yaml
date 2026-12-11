@@ -1,0 +1,64 @@
+# شركة وهمية للتطوير والاختبار والعرض. كل البيانات مخترعة.
+# الرقم الضريبي وأي أرقام تسجيل هنا غير حقيقية ولا تُرسل لأي جهة.
+
+tenant:
+  code: NILE
+  name_ar: مجموعة النيل (وهمية)
+
+legal_entities:
+  - code: NILE-01
+    name_ar: شركة النيل للاستيراد والتجارة (وهمية)
+    name_en: Nile Import & Trading Co. (fictional)
+    functional_currency: EGP
+    tax_id: "000000001"          # وهمي
+    fiscal_year_start: "01-01"
+    costing: moving_average      # D-04
+    branches:
+      - code: CAI
+        name_ar: فرع القاهرة
+        locations:
+          - { code: CAI-MAIN, name_ar: مخزن القاهرة الرئيسي, type: warehouse }
+          - { code: CAI-DMG,  name_ar: مخزن التالف - القاهرة, type: damaged }
+          - { code: CAI-POS,  name_ar: موقع كاشير القاهرة, type: pos, allow_negative: true }   # D-05
+      - code: ALX
+        name_ar: فرع الإسكندرية
+        locations:
+          - { code: ALX-MAIN, name_ar: مخزن الإسكندرية, type: warehouse }
+          - { code: ALX-POS,  name_ar: موقع كاشير الإسكندرية, type: pos, allow_negative: true }
+    in_transit_location: { code: TRANSIT, name_ar: في الطريق, type: in_transit }
+    bank_accounts:
+      - { code: BNK-EGP, name_ar: البنك الأهلي (وهمي) - جنيه, currency: EGP, gl: "1101" }
+      - { code: BNK-USD, name_ar: البنك الأهلي (وهمي) - دولار, currency: USD, gl: "1102" }
+
+currencies:
+  - { code: EGP, functional: true }
+  - { code: USD }
+
+vat:
+  standard_rate: 0.14          # للأمثلة فقط [تحقق محلي]
+  export_rate: 0.00            # [تحقق محلي]
+
+items:
+  - { code: ITM-001, name_ar: مكيف سبليت 1.5 حصان, uom: unit, group: appliances }
+  - { code: ITM-002, name_ar: فلتر مياه 7 مراحل, uom: unit, group: appliances }
+  - { code: ITM-003, name_ar: خلاط كهربائي, uom: unit, group: small_appliances }
+  - { code: ITM-004, name_ar: غسالة أطباق, uom: unit, group: appliances }
+  # الملف ده نواة. سكريبت التوليد يكمّل لـ 200 صنف بأسماء وباركود عشوائي.
+
+customers:
+  - { code: CUS-001, name_ar: مؤسسة الأمل للتوزيع (وهمية), type: b2b, currency: EGP, credit_limit: 500000 }
+  - { code: CUS-002, name_ar: Gulf Retail LLC (fictional), type: export, currency: USD, credit_limit: 50000 }
+  - { code: CUS-003, name_ar: عميل نقدي, type: walk_in, currency: EGP }
+
+suppliers:
+  - { code: SUP-001, name_ar: Shenzhen Home Appliances (fictional), currency: USD, country: CN }
+  - { code: SUP-002, name_ar: شركة الدلتا للتوريدات (وهمية), currency: EGP, country: EG }
+  - { code: SUP-003, name_ar: المخلص الجمركي السريع (وهمي), currency: EGP, country: EG }
+
+users:
+  - { username: admin,      role: system_admin }
+  - { username: accountant, role: accountant,         scope: { entity: NILE-01 } }
+  - { username: storekeeper,role: storekeeper,        scope: { locations: [CAI-MAIN, CAI-DMG] } }
+  - { username: sales_cai,  role: sales_rep,          scope: { branch: CAI } }
+  - { username: mgr_alx,    role: branch_manager,     scope: { branch: ALX } }
+  - { username: cashier1,   role: cashier,            scope: { locations: [CAI-POS] } }
