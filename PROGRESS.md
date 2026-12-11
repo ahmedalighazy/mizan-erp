@@ -1,5 +1,120 @@
 # Progress
 
+## Session 2 gaps + Session 3 — M18 GL (done)
+
+### Gap 1 — in-transit location
+
+The seed loaded only 5 locations; `seed/fake_company.yaml` has 6 — `TRANSIT` is entity-level, not tied to
+a branch. Fixed:
+
+- `locations.branch_id` is now nullable, but only for `type = 'in_transit'`: a DB **check constraint**
+  (`locations_branch_required_unless_in_transit`) rejects a non-transit location with no branch, and a
+  **partial unique index** (`locations_one_in_transit_per_entity`, `WHERE type = 'in_transit'`) allows at
+  most one in-transit location per legal entity.
+- `OrgService.upsertInTransitLocation` is the dedicated, idempotent upsert for it (targets that partial
+  index via `targetWhere`); `seed.ts` now loads `entitySeed.in_transit_location`.
+- 4 new tests (`test/integration/in-transit-location.integration.spec.ts`): the seed gives 6 locations
+  including `TRANSIT` with no branch; a raw insert of a non-transit location with no branch is rejected by
+  the check constraint; a second in-transit location for the same entity is rejected by the partial unique
+  index; the upsert is idempotent.
+
+### Gap 2 — permissions and a server-side guard
+
+- **`m02-iam`** gains `permissions` (a fixed catalog — `org.read`, `gl.journal.post`, `gl.journal.manual`,
+  `inventory.move.post`) and `role_permissions`. `permission-catalog.ts` holds the catalog and sensible
+  default grants per seeded role (`system_admin` gets all four; `accountant` gets `org.read` +
+  `gl.journal.*`; `storekeeper` gets `org.read` + `inventory.move.post`; everyone else gets `org.read`).
+- **`IamService.can(membershipId, tenantId, permissionCode, scope?)`** combines permission + scope +
+  validity dates in one decision — the call a route guard makes. `getAccessibleBranchIds`/
+  `canAccessBranch` were refactored to share the same active-assignment lookup instead of duplicating the
+  validity-date filter.
+- **`PermissionGuard` + `@RequirePermission`** (`apps/api/src/auth/`), applied to the new
+  `GET /org/branches/:id` (`apps/api/src/http/branches.controller.ts`). Authentication is a **dev-only**
+  `X-User-Email`/`X-Tenant-Code` header pair — there is no real login flow yet — and the guard
+  **hard-rejects every request with 401 when `NODE_ENV=production`**, so this can never reach a real
+  deployment.
+- 9 new tests across `test/integration/branches-permission.integration.spec.ts` (HTTP, via `supertest`:
+  `mgr_alx` gets 200 for branch ALX and 403 for branch CAI; no headers → 401; unknown identity → 401;
+  valid headers still rejected with 401 when `NODE_ENV=production`; `admin` gets 200 for both branches) and
+  `test/integration/m02-permissions.integration.spec.ts` (direct `IamService.can()`: a cashier is denied
+  `gl.journal.post` but allowed `org.read`; an accountant has both `gl.journal.post` and
+  `gl.journal.manual`; a storekeeper has `inventory.move.post` but not `gl.journal.post`; `mgr_alx`'s
+  `org.read` is true for ALX and false for CAI; a permission never granted to a role is denied even with a
+  matching scope).
+
+### Session 3 — M18 GL: chart of accounts, periods, posting engine
+
+Read `docs/spec/modules/M18.md`, `seed/chart_of_accounts.csv` and `seed/posting_rules.yaml` first, as
+instructed. Built the P0 slice the spec calls out as "what gets built first after the platform": the
+central posting engine, control accounts, and the idempotency guarantee — plus the chart of accounts and
+fiscal periods the engine needs to run at all. **`seed/posting_rules.yaml` was not modified** — only read.
+
+- **`apps/api/src/modules/m18-gl`** (pgSchema `m18_gl`), module folder/schema name exactly as instructed:
+  - `accounts` — one chart per legal entity, loaded from `seed/chart_of_accounts.csv` (42 accounts:
+    assets/liabilities/equity/revenue/expense, each flagged `is_control` or not, with a currency mode).
+  - `periods` — calendar-month fiscal periods per legal entity, `status` open/closed. **M18's own spec
+    assigns period status to M25** ("حالة الفترة لـ M25"), which doesn't exist yet; this table is a
+    deliberate placeholder documented in the schema comment for M25 to take over once it's built — it
+    exists now only because the posting engine needs *some* answer to "is this date's period open?".
+  - `journal_entries` / `journal_lines` — one row per posted entry (automatic or manual), with a
+    **unique index on `(legal_entity_id, source_type, source_id, event)`** — the idempotency key
+    M18-FR-003/CMN-07 require, enforced by the database, not just an application-level check.
+  - `journal_lines.amount` uses `numeric` built from `NUMERIC_PRECISION.money` (`packages/shared`), per
+    instruction, for every amount column.
+- **`posting-rules.ts`**: loads and caches `seed/posting_rules.yaml` once per process — the accountant
+  edits that file to change how an event maps to accounts, never this code (D-08 / CLAUDE.md rule #2).
+- **`GlService.post(request)`** — the central posting engine (M18-FR-002):
+  1. Idempotency pre-check (`getJournalEntryBySource`) returns the existing entry if this
+     `(legalEntityId, sourceType, sourceId, event)` was already posted — the **DB unique index is still
+     the actual guarantee** under real concurrency; a unique-violation on insert falls back to re-fetching
+     and returning the entry that won the race, rather than erroring.
+  2. Rejects if the posting date's period doesn't exist or is closed (M18-UAT-002).
+  3. Resolves the event's rule from `posting_rules.yaml`, substitutes `{placeholder}` account codes and
+     amount fields from the request's payload, applies `side: auto` (positive → debit, negative → credit)
+     and `skip_if_zero`.
+  4. Rejects if debits ≠ credits, naming the difference (M18-UAT-001).
+  5. Resolves every line's account code **before writing anything** — if any account is missing, the
+     whole posting fails with no partial entry (M18-UAT-007).
+  6. Writes the entry + all lines in one transaction (`runInTransaction`).
+- **`GlService.createManualJournalEntry(...)`** — a minimal manual-entry path (no draft/submit/approve
+  workflow yet — that's explicitly P1, left for a later session): balance + period checks like `post()`,
+  plus the one check that's specific to manual entries — **rejects any line on a control account**
+  (M18-FR-008/UAT-005), since that restriction is about *how* an entry was created, not a property of the
+  account itself (the engine posts to control accounts like inventory constantly and correctly).
+- **Seed**: the chart of accounts is loaded per legal entity (idempotent upsert, re-seeding never changes
+  an existing row's `is_control`/etc. by surprise); fiscal periods are seeded as open calendar months for
+  `[current year − 1, current year, current year + 1]`, so the seed stays usable without ever needing a
+  date update.
+- 9 new tests (`test/integration/m18-gl.integration.spec.ts`): chart of accounts has both control and
+  non-control accounts; a period exists and is open for today; `sales.delivery.posted` posts a balanced
+  entry straight from `posting_rules.yaml`; posting the same document+event twice yields one entry, not
+  two; an unbalanced entry is rejected naming the difference; posting into a closed period is rejected;
+  a missing account fails the whole posting with no partial entry left behind; a manual entry on a control
+  account is rejected; a manual entry on non-control accounts succeeds.
+
+**Deferred, out of this session's asked-for scope** (chart of accounts + periods + posting engine only):
+exchange rates/FX revaluation (M18-FR-006/007), the manual-entry draft→submit→approve→posted workflow and
+entry reversal (M18-FR-004/005), opening balances (M18-FR-009), the control-account reconciliation report
+(M18-FR-010), and an HTTP layer for M18 (no controller yet — `GlService` is called directly, the same way
+`IamService`/`OrgService` were before Session 2 added the first guarded route).
+
+### Test results
+
+```
+pnpm run lint   → 0 errors, 0 warnings
+pnpm run test   → 5/5 packages, all unit tests pass (unchanged from Session 2)
+pnpm run build  → all packages OK
+
+pnpm --filter @mizan/api run test:integration (DATABASE_URL -> dockerized postgres) → 7 suites, 32/32 passed:
+  transaction-propagation.integration.spec.ts     3
+  seed-idempotency.integration.spec.ts            1  (now asserts 6 locations, not 5)
+  m02-branch-scope.integration.spec.ts             5
+  in-transit-location.integration.spec.ts          4  (gap 1)
+  m02-permissions.integration.spec.ts              5  (gap 2)
+  branches-permission.integration.spec.ts          5  (gap 2)
+  m18-gl.integration.spec.ts                       9  (session 3)
+```
+
 ## Session 2 follow-ups + M01/M02 (done)
 
 Before Session 2, three small follow-ups from reviewing the Session 1 fixes:

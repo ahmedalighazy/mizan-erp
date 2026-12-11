@@ -2,11 +2,12 @@ import { Module } from '@nestjs/common';
 import { HealthController } from './health/health.controller';
 import { OrgModule } from './modules/m01-org';
 import { IamModule } from './modules/m02-iam';
+import { GlModule } from './modules/m18-gl';
 import { BranchesController } from './http/branches.controller';
 import { PermissionGuard } from './auth/permission.guard';
 
 @Module({
-  imports: [OrgModule, IamModule],
+  imports: [OrgModule, IamModule, GlModule],
   controllers: [HealthController, BranchesController],
   providers: [PermissionGuard],
 })

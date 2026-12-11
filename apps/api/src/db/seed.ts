@@ -1,7 +1,51 @@
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { parse } from 'yaml';
 import { OrgService, type LocationType } from '../modules/m01-org';
 import { DEFAULT_ROLE_PERMISSIONS, IamService, PERMISSION_CATALOG } from '../modules/m02-iam';
+import { GlService, type AccountType } from '../modules/m18-gl';
+
+// Fiscal periods are seeded as plain calendar months (fiscal_year_start is
+// "01-01" for every seeded entity) for a window of years around "now", so
+// the seed stays usable for ad-hoc testing without ever needing an update.
+const SEED_PERIOD_YEARS = [new Date().getFullYear() - 1, new Date().getFullYear(), new Date().getFullYear() + 1];
+
+interface ChartOfAccountsRow {
+  code: string;
+  nameAr: string;
+  nameEn: string | null;
+  type: AccountType;
+  parentCode: string | null;
+  isControl: boolean;
+  currencyMode: string;
+}
+
+/**
+ * seed/chart_of_accounts.csv has no quoted fields (no commas inside a
+ * value) — a plain comma split per line is exact for this file. Switch to a
+ * real CSV parser if that ever stops being true.
+ */
+function parseChartOfAccountsCsv(csvText: string): ChartOfAccountsRow[] {
+  const [, ...lines] = csvText.trim().split('\n');
+  return lines
+    .filter((line) => line.trim().length > 0)
+    .map((line) => {
+      const [code, nameAr, nameEn, type, parentCode, isControl, currencyMode] = line.split(',');
+      return {
+        code,
+        nameAr,
+        nameEn: nameEn || null,
+        type: type as AccountType,
+        parentCode: parentCode || null,
+        isControl: isControl === 'true',
+        currencyMode,
+      };
+    });
+}
+
+function daysInMonth(year: number, month: number): number {
+  return new Date(year, month, 0).getDate();
+}
 
 // Seed data never has a real validFrom date in the YAML — it's test/dev/demo
 // data (CLAUDE.md: "شركة النيل" is the fictional test company, never the
@@ -67,6 +111,10 @@ export async function loadSeed(filePath: string): Promise<void> {
 
   const org = new OrgService();
   const iam = new IamService(org);
+  const gl = new GlService();
+
+  const chartOfAccountsPath = path.join(path.dirname(filePath), 'chart_of_accounts.csv');
+  const chartOfAccounts = parseChartOfAccountsCsv(readFileSync(chartOfAccountsPath, 'utf8'));
 
   const tenant = await org.upsertTenant({ code: data.tenant.code, nameAr: data.tenant.name_ar });
 
@@ -105,6 +153,34 @@ export async function loadSeed(filePath: string): Promise<void> {
       costingMethod: entitySeed.costing,
     });
     entitiesByCode.set(entitySeed.code, entity);
+
+    for (const accountRow of chartOfAccounts) {
+      await gl.upsertAccount({
+        tenantId: tenant.id,
+        legalEntityId: entity.id,
+        code: accountRow.code,
+        nameAr: accountRow.nameAr,
+        nameEn: accountRow.nameEn,
+        type: accountRow.type,
+        parentCode: accountRow.parentCode,
+        isControl: accountRow.isControl,
+        currencyMode: accountRow.currencyMode,
+      });
+    }
+
+    for (const year of SEED_PERIOD_YEARS) {
+      for (let month = 1; month <= 12; month++) {
+        const mm = String(month).padStart(2, '0');
+        await gl.upsertPeriod({
+          tenantId: tenant.id,
+          legalEntityId: entity.id,
+          year,
+          periodNumber: month,
+          startDate: `${year}-${mm}-01`,
+          endDate: `${year}-${mm}-${String(daysInMonth(year, month)).padStart(2, '0')}`,
+        });
+      }
+    }
 
     for (const branchSeed of entitySeed.branches) {
       const branch = await org.upsertBranch({
