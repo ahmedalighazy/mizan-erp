@@ -8,6 +8,8 @@ export type {
   JournalEntry,
   JournalLine,
   JournalLineSide,
+  PartyType,
+  LineDetailOverride,
   PostRequest,
   ManualJournalEntryInput,
   ManualJournalLineInput,

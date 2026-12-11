@@ -47,6 +47,11 @@ function daysInMonth(year: number, month: number): number {
   return new Date(year, month, 0).getDate();
 }
 
+/** Only leaf accounts can receive a journal line (Session 3 review item #4) — any code that is some other row's parentCode is a parent, not a leaf. */
+function isPostableAccount(code: string, rows: ChartOfAccountsRow[]): boolean {
+  return !rows.some((row) => row.parentCode === code);
+}
+
 // Seed data never has a real validFrom date in the YAML — it's test/dev/demo
 // data (CLAUDE.md: "شركة النيل" is the fictional test company, never the
 // real pilot customer), so role assignments are simply "valid since always".
@@ -164,6 +169,7 @@ export async function loadSeed(filePath: string): Promise<void> {
         type: accountRow.type,
         parentCode: accountRow.parentCode,
         isControl: accountRow.isControl,
+        isPostable: isPostableAccount(accountRow.code, chartOfAccounts),
         currencyMode: accountRow.currencyMode,
       });
     }

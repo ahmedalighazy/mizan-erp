@@ -1,5 +1,72 @@
 # Progress
 
+## Session 3 review fixes — M18 GL posting engine (done)
+
+A review of Session 3 found the posting engine — the core of the system — needed nine fixes before
+Session 4. All nine are done, each with a test. `seed/posting_rules.yaml` was **not** changed; the
+extension needed for currency/dimensions lives entirely in application code (`PostRequest.lineDetails`,
+optional and additive — every existing rule keeps working unchanged when no override is given).
+
+1. **Currency + dimensions on journal lines.** `journal_lines` gained `currency`, `amount_in_currency
+   numeric(19,4)`, `fx_rate numeric(19,8)` (the existing `amount` column is now explicitly documented as
+   the functional-currency amount — **balance is still checked on it alone**), and five nullable
+   dimensions: `branch_id`, `cost_center_id`, `party_type` + `party_id`, `shipment_id`. A line defaults to
+   the functional currency, `fx_rate` 1, `amount_in_currency = amount`, and no dimensions unless the
+   caller supplies a `lineDetails` override keyed by the rule line's `amount` payload field name (e.g.
+   `{ paid: { currency: 'USD', fxRate: '48.5', amountInCurrency: '20.62' } }` for a `{bank_account}` line).
+   `accounts.currency_mode` is now enforced: an account with a fixed currency (e.g. `1102` / USD) rejects
+   any line not in that currency, with a clear error naming both.
+2. **Idempotency moved fully inside the transaction.** The old catch-unique-violation pattern is gone.
+   `insertEntryWithLines` now does `INSERT ... ON CONFLICT (legal_entity_id, source_type, source_id, event)
+   DO NOTHING RETURNING *`; if nothing comes back, it selects the existing entry instead. Proven by calling
+   `post()` twice for the same event **inside one `runInTransaction`** — one entry, and the transaction
+   still commits (verified by reading the entry back afterward, from outside that transaction).
+3. **Different lines under the same key now throws.** Every entry stores a `lines_hash` (sha256 of its
+   resolved, canonical lines). On a conflicting insert, the existing entry's hash is compared to the
+   newly-resolved one; a mismatch throws instead of silently returning the old entry.
+4. **Only leaf accounts are postable.** `accounts.is_postable` is computed during seeding — `false` for
+   any code that is some other row's `parent` in `chart_of_accounts.csv`. `post()`,
+   `createManualJournalEntry()`, and `reverse()` all reject a non-postable account.
+5. **Period check moved inside the posting transaction, with real row locks.** `post()`/manual entries/
+   `reverse()` all lock the period row `FOR SHARE` before checking its status; `closePeriod` takes
+   `FOR UPDATE` on the same row. Proven with two genuinely concurrent Postgres connections (not mocked):
+   one transaction holds the period row `FOR SHARE` open; `closePeriod()` (real production code, a separate
+   connection from the pool) is shown to block for as long as that lock is held, then proceed the instant
+   it's released — timestamps confirm the ordering, not just that both calls eventually returned.
+6. **Entry numbering + reversal.** `journal_entries` gained `entry_number` (sequential and gap-free per
+   `(legal_entity_id, fiscal_year)` — allocated via an atomic upsert-increment counter table, and only
+   *after* the idempotency insert confirms this is genuinely a new entry, so a resubmit or a rolled-back
+   posting never burns a number), `description`, `created_by`, `reversal_of_entry_id`. New
+   `GlService.reverse(entryId, date, reason)` posts the exact mirror entry (every line's side swapped,
+   same accounts/amounts/currency/dimensions), links it via `reversal_of_entry_id`, leaves the original
+   entry visible and unmodified, and refuses to reverse the same entry twice.
+7. **Manual entries take a caller-supplied idempotency key.** `createManualJournalEntry` now requires a
+   `sourceId` (the client's own key) instead of generating a random one internally, going through the
+   exact same idempotent-insert path as `post()` — a double submit with the same `sourceId` produces one
+   entry, not two.
+8. **DB check constraints**: `journal_lines.side IN ('debit','credit')`, `amount > 0`,
+   `amount_in_currency > 0` — proven by two raw inserts that bypass `GlService` entirely and are rejected
+   by Postgres itself.
+9. **`getPeriodForDate` filters in SQL**, not by fetching every period and filtering in JS.
+
+### Test results
+
+```
+pnpm run lint   → 0 errors, 0 warnings
+pnpm run test   → 5/5 packages, all unit tests pass
+pnpm run build  → all packages OK
+
+pnpm --filter @mizan/api run test:integration (DATABASE_URL -> dockerized postgres) → 7 suites, 42/42 passed:
+  transaction-propagation.integration.spec.ts      3
+  seed-idempotency.integration.spec.ts             1
+  m02-branch-scope.integration.spec.ts              5
+  in-transit-location.integration.spec.ts           4
+  m02-permissions.integration.spec.ts               5
+  branches-permission.integration.spec.ts           5
+  m18-gl.integration.spec.ts                       19  (9 new/rewritten for this review, incl. the
+                                                         two-connection FOR SHARE/FOR UPDATE lock test)
+```
+
 ## Session 2 gaps + Session 3 — M18 GL (done)
 
 ### Gap 1 — in-transit location
