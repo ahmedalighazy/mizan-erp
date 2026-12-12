@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX IF NOT EXISTS "journal_entries_reversal_of_entry_unique" ON "m18_gl"."journal_entries" USING btree ("reversal_of_entry_id") WHERE "journal_entries"."reversal_of_entry_id" is not null;

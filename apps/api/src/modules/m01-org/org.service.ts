@@ -200,6 +200,11 @@ export class OrgService {
     return (row as LegalEntity) ?? null;
   }
 
+  async getLegalEntityById(id: string): Promise<LegalEntity | null> {
+    const [row] = await currentDb().select().from(legalEntities).where(eq(legalEntities.id, id));
+    return (row as LegalEntity) ?? null;
+  }
+
   async getBranchByCode(legalEntityId: string, code: string): Promise<Branch | null> {
     const [row] = await currentDb()
       .select()
@@ -211,6 +216,11 @@ export class OrgService {
   async getBranchById(branchId: string): Promise<Branch | null> {
     const [row] = await currentDb().select().from(branches).where(eq(branches.id, branchId));
     return (row as Branch) ?? null;
+  }
+
+  async getLocationById(locationId: string): Promise<Location | null> {
+    const [row] = await currentDb().select().from(locations).where(eq(locations.id, locationId));
+    return (row as Location) ?? null;
   }
 
   /** Expands a legal-entity-scoped role assignment down to the branches it covers (used by m02-iam). */

@@ -12,7 +12,7 @@ const SEED_FILE = path.join(__dirname, '../../../../seed/fake_company.yaml');
 describe('M18 GL: chart of accounts, periods, posting engine', () => {
   const db = getDb();
   const org = new OrgService();
-  const gl = new GlService();
+  const gl = new GlService(org);
   let tenantId: string;
   let legalEntityId: string;
 
@@ -289,13 +289,15 @@ describe('M18 GL: chart of accounts, periods, posting engine', () => {
       event: 'ap.payment.posted',
       postingDate: '2026-06-15',
       payload: { carrying: '1000.00', fx_diff: '0', paid: '1000.00', bank_account: '1102' },
-      lineDetails: { paid: { currency: 'USD', fxRate: '48.5', amountInCurrency: '20.62' } },
+      // fx_rate x amount_in_currency must equal the functional amount exactly
+      // (follow-up #B) — 50 x 20.00 = 1000.00.
+      lineDetails: { paid: { currency: 'USD', fxRate: '50', amountInCurrency: '20.00' } },
     });
     const lines = await gl.getLinesForEntry(entry.id);
     const bankLine = lines.find((l) => l.currency === 'USD');
     expect(bankLine).toBeDefined();
-    expect(Number(bankLine!.fxRate)).toBeCloseTo(48.5, 8);
-    expect(Number(bankLine!.amountInCurrency)).toBeCloseTo(20.62, 4);
+    expect(Number(bankLine!.fxRate)).toBeCloseTo(50, 8);
+    expect(Number(bankLine!.amountInCurrency)).toBeCloseTo(20.0, 4);
     // Balance is still checked on the functional amount only.
     expect(Number(bankLine!.amount)).toBeCloseTo(1000, 4);
   });
@@ -463,4 +465,142 @@ describe('M18 GL: chart of accounts, periods, posting engine', () => {
     },
     10000,
   );
+
+  it('the functional currency comes from the legal entity (m01-org), not posting_rules.yaml (follow-up #A)', async () => {
+    // upsertLegalEntity never changes an existing entity's functional
+    // currency (by design — it's an invariant once set), so a brand new
+    // entity with a different currency is the clean way to prove this:
+    // posting_rules.yaml's functional_currency is "EGP" everywhere, but
+    // this entity's lines must come out in USD regardless.
+    const altEntity = await org.upsertLegalEntity({
+      tenantId,
+      code: 'TEST-USD',
+      nameAr: 'كيان اختباري بعملة الدولار',
+      functionalCurrency: 'USD',
+      fiscalYearStart: '01-01',
+      costingMethod: 'moving_average',
+    });
+    await gl.upsertAccount({ tenantId, legalEntityId: altEntity.id, code: '5101', nameAr: 'تكلفة المبيعات', type: 'expense' });
+    await gl.upsertAccount({ tenantId, legalEntityId: altEntity.id, code: '1301', nameAr: 'المخزون', type: 'asset', isControl: true });
+    await gl.upsertPeriod({
+      tenantId,
+      legalEntityId: altEntity.id,
+      year: 2026,
+      periodNumber: 6,
+      startDate: '2026-06-01',
+      endDate: '2026-06-30',
+    });
+
+    const entry = await gl.post({
+      tenantId,
+      legalEntityId: altEntity.id,
+      sourceType: 'm16.delivery',
+      sourceId: randomUUID(),
+      event: 'sales.delivery.posted',
+      postingDate: '2026-06-20',
+      payload: { cost: '10.00' },
+    });
+    const lines = await gl.getLinesForEntry(entry.id);
+    expect(lines.every((l) => l.currency === 'USD')).toBe(true);
+  });
+
+  it('rejects a line whose functional amount does not equal amount_in_currency × fx_rate (follow-up #B)', async () => {
+    await expect(
+      gl.createManualJournalEntry({
+        tenantId,
+        legalEntityId,
+        postingDate: '2026-06-15',
+        sourceId: randomUUID(),
+        lines: [
+          { accountCode: '5302', side: 'debit', amount: '100.00', currency: 'USD', fxRate: '48', amountInCurrency: '1.00' },
+          { accountCode: '1104', side: 'credit', amount: '100.00' },
+        ],
+      }),
+    ).rejects.toThrow(/does not equal/);
+  });
+
+  it('rejects a functional-currency line whose fx_rate is not 1, even when the amounts are internally consistent (follow-up #B)', async () => {
+    await expect(
+      gl.createManualJournalEntry({
+        tenantId,
+        legalEntityId,
+        postingDate: '2026-06-15',
+        sourceId: randomUUID(),
+        lines: [
+          // 50.00 x 2 = 100.00, so the cross-multiplication check alone would
+          // pass — this must be rejected specifically because the line
+          // claims to be in EGP (the functional currency) at a rate other
+          // than 1.
+          { accountCode: '5302', side: 'debit', amount: '100.00', currency: 'EGP', fxRate: '2', amountInCurrency: '50.00' },
+          { accountCode: '1104', side: 'credit', amount: '100.00' },
+        ],
+      }),
+    ).rejects.toThrow(/fx_rate = 1/);
+  });
+
+  it('the database allows at most one reversal per entry (follow-up #C)', async () => {
+    const entry = await gl.post({
+      tenantId,
+      legalEntityId,
+      sourceType: 'm16.delivery',
+      sourceId: randomUUID(),
+      event: 'sales.delivery.posted',
+      postingDate: '2026-06-15',
+      payload: { cost: '50.00' },
+    });
+    const postingDate = '2026-06-15';
+    const period = await gl.getPeriodForDate(legalEntityId, postingDate);
+
+    await db.execute(sql`
+      insert into m18_gl.journal_entries
+        (id, tenant_id, legal_entity_id, source_type, source_id, event, posting_date, fiscal_year, lines_hash, reversal_of_entry_id)
+      values
+        (${randomUUID()}, ${tenantId}, ${legalEntityId}, 'reversal-test', ${randomUUID()}, 'reversal-test.a', ${postingDate}, ${period!.year}, 'hash-a', ${entry.id})
+    `);
+
+    await expect(
+      db.execute(sql`
+        insert into m18_gl.journal_entries
+          (id, tenant_id, legal_entity_id, source_type, source_id, event, posting_date, fiscal_year, lines_hash, reversal_of_entry_id)
+        values
+          (${randomUUID()}, ${tenantId}, ${legalEntityId}, 'reversal-test', ${randomUUID()}, 'reversal-test.b', ${postingDate}, ${period!.year}, 'hash-b', ${entry.id})
+      `),
+    ).rejects.toThrow();
+  });
+
+  it('getAccountBalance returns the functional debit-minus-credit balance, as of a date and by dimension (follow-up #D)', async () => {
+    const branchId = randomUUID();
+    await gl.createManualJournalEntry({
+      tenantId,
+      legalEntityId,
+      postingDate: '2026-06-18',
+      sourceId: randomUUID(),
+      lines: [
+        { accountCode: '5304', side: 'debit', amount: '80.00', branchId },
+        { accountCode: '1104', side: 'credit', amount: '80.00' },
+      ],
+    });
+    await gl.createManualJournalEntry({
+      tenantId,
+      legalEntityId,
+      postingDate: '2026-06-19',
+      sourceId: randomUUID(),
+      lines: [
+        { accountCode: '5304', side: 'debit', amount: '40.00' },
+        { accountCode: '1104', side: 'credit', amount: '40.00' },
+      ],
+    });
+
+    const total = await gl.getAccountBalance(legalEntityId, '5304');
+    expect(total.toFixed(2)).toBe('120.00');
+
+    const asOf18 = await gl.getAccountBalance(legalEntityId, '5304', '2026-06-18');
+    expect(asOf18.toFixed(2)).toBe('80.00');
+
+    const branchOnly = await gl.getAccountBalance(legalEntityId, '5304', undefined, { branchId });
+    expect(branchOnly.toFixed(2)).toBe('80.00');
+
+    const noneYet = await gl.getAccountBalance(legalEntityId, '5304', '2026-06-01');
+    expect(noneYet.toFixed(2)).toBe('0.00');
+  });
 });

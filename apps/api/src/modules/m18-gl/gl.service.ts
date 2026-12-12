@@ -3,8 +3,9 @@ import { Injectable } from '@nestjs/common';
 import { Money, type MoneyInput } from '@mizan/shared';
 import { and, eq, gte, lte, sql } from 'drizzle-orm';
 import { currentDb, runInTransaction } from '../../db/context';
+import { OrgService } from '../m01-org';
 import { accounts, entryNumberCounters, journalEntries, journalLines, periods } from './db/schema';
-import { getPostingRule, loadPostingRules, type PostingRuleDefinition } from './posting-rules';
+import { getPostingRule, type PostingRuleDefinition } from './posting-rules';
 
 export type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
 export type PeriodStatus = 'open' | 'closed';
@@ -157,6 +158,7 @@ interface InsertEntryParams {
   reversalOfEntryId?: string | null;
   lines: ResolvedLine[];
   enforceControlAccountRestriction: boolean;
+  functionalCurrency: string;
 }
 
 function checkBalance(lines: ResolvedLine[], label: string): void {
@@ -171,6 +173,28 @@ function checkBalance(lines: ResolvedLine[], label: string): void {
     throw new Error(
       `${label} is not balanced: debit ${totalDebit.toFixed(4)} vs credit ${totalCredit.toFixed(4)} ` +
         `(difference ${difference.toFixed(4)}).`,
+    );
+  }
+}
+
+// Review item #B: amount (functional) must equal
+// round_half_up(amount_in_currency × fx_rate, 4), and a line whose currency
+// IS the functional currency must carry fx_rate = 1 — a line can't claim to
+// be "in EGP" at a rate other than 1 when EGP is already the functional
+// currency.
+function validateLineConsistency(line: ResolvedLine, functionalCurrency: string): void {
+  const expected = line.amountInCurrency.multiply(line.fxRate).round(4);
+  const actual = line.amount.round(4);
+  if (!expected.equals(actual)) {
+    throw new Error(
+      `Line on account ${line.accountCode}: functional amount ${actual.toFixed(4)} does not equal ` +
+        `amount_in_currency (${line.amountInCurrency.toFixed(4)}) × fx_rate (${line.fxRate}) = ${expected.toFixed(4)}.`,
+    );
+  }
+  if (line.currency === functionalCurrency && Number(line.fxRate) !== 1) {
+    throw new Error(
+      `Line on account ${line.accountCode}: a functional-currency (${functionalCurrency}) line must have ` +
+        `fx_rate = 1, got ${line.fxRate}.`,
     );
   }
 }
@@ -203,6 +227,17 @@ function computeLinesHash(lines: ResolvedLine[]): string {
  */
 @Injectable()
 export class GlService {
+  constructor(private readonly org: OrgService) {}
+
+  /** The functional currency is the legal entity's own (m01-org), never posting_rules.yaml (review item #A). */
+  private async getFunctionalCurrency(legalEntityId: string): Promise<string> {
+    const entity = await this.org.getLegalEntityById(legalEntityId);
+    if (!entity) {
+      throw new Error(`No legal entity with id "${legalEntityId}".`);
+    }
+    return entity.functionalCurrency;
+  }
+
   // ---------------------------------------------------------------- accounts
 
   async upsertAccount(input: {
@@ -365,12 +400,53 @@ export class GlService {
       .where(eq(journalLines.journalEntryId, journalEntryId))) as JournalLine[];
   }
 
+  /**
+   * The functional-currency balance of one account (debit − credit),
+   * optionally as of a date and/or filtered to matching dimensions. M16
+   * needs this to reconcile stock valuation against account 1301.
+   */
+  async getAccountBalance(
+    legalEntityId: string,
+    accountCode: string,
+    asOfDate?: string,
+    dimensions?: {
+      branchId?: string;
+      costCenterId?: string;
+      partyType?: PartyType;
+      partyId?: string;
+      shipmentId?: string;
+    },
+  ): Promise<Money> {
+    const account = await this.getAccountByCode(legalEntityId, accountCode);
+    if (!account) {
+      throw new Error(`No account with code "${accountCode}" in this legal entity's chart of accounts.`);
+    }
+
+    const conditions = [eq(journalEntries.legalEntityId, legalEntityId), eq(journalLines.accountId, account.id)];
+    if (asOfDate) conditions.push(lte(journalEntries.postingDate, asOfDate));
+    if (dimensions?.branchId) conditions.push(eq(journalLines.branchId, dimensions.branchId));
+    if (dimensions?.costCenterId) conditions.push(eq(journalLines.costCenterId, dimensions.costCenterId));
+    if (dimensions?.partyType) conditions.push(eq(journalLines.partyType, dimensions.partyType));
+    if (dimensions?.partyId) conditions.push(eq(journalLines.partyId, dimensions.partyId));
+    if (dimensions?.shipmentId) conditions.push(eq(journalLines.shipmentId, dimensions.shipmentId));
+
+    const [result] = await currentDb()
+      .select({
+        balance: sql<string>`coalesce(sum(case when ${journalLines.side} = 'debit' then ${journalLines.amount} else -${journalLines.amount} end), 0)`,
+      })
+      .from(journalLines)
+      .innerJoin(journalEntries, eq(journalLines.journalEntryId, journalEntries.id))
+      .where(and(...conditions));
+
+    return Money.of(result.balance);
+  }
+
   private resolveRuleLines(
     rule: PostingRuleDefinition,
     payload: Record<string, MoneyInput>,
     lineDetails: Record<string, LineDetailOverride> | undefined,
+    functionalCurrency: string,
   ): ResolvedLine[] {
-    const functionalCurrency = loadPostingRules().functional_currency;
     const resolved: ResolvedLine[] = [];
 
     for (const lineDef of rule.lines) {
@@ -486,6 +562,7 @@ export class GlService {
     // (M18-UAT-007: no partial entry).
     const accountIdByCode = new Map<string, string>();
     for (const line of params.lines) {
+      validateLineConsistency(line, params.functionalCurrency);
       if (accountIdByCode.has(line.accountCode)) continue;
       const account = await this.getAccountByCode(params.legalEntityId, line.accountCode);
       if (!account) {
@@ -565,7 +642,8 @@ export class GlService {
     if (!rule) {
       throw new Error(`No posting rule for event "${request.event}" in seed/posting_rules.yaml.`);
     }
-    const resolvedLines = this.resolveRuleLines(rule, request.payload, request.lineDetails);
+    const functionalCurrency = await this.getFunctionalCurrency(request.legalEntityId);
+    const resolvedLines = this.resolveRuleLines(rule, request.payload, request.lineDetails, functionalCurrency);
 
     return runInTransaction(() =>
       this.insertEntryWithLines({
@@ -578,6 +656,7 @@ export class GlService {
         postingDate: request.postingDate,
         lines: resolvedLines,
         enforceControlAccountRestriction: false,
+        functionalCurrency,
       }),
     );
   }
@@ -595,7 +674,7 @@ export class GlService {
       throw new Error('A manual journal entry needs at least one line.');
     }
 
-    const functionalCurrency = loadPostingRules().functional_currency;
+    const functionalCurrency = await this.getFunctionalCurrency(input.legalEntityId);
     const resolvedLines: ResolvedLine[] = input.lines.map((line) => {
       const amount = Money.of(line.amount);
       if (!amount.isPositive()) {
@@ -629,6 +708,7 @@ export class GlService {
         createdBy: input.createdBy ?? null,
         lines: resolvedLines,
         enforceControlAccountRestriction: true,
+        functionalCurrency,
       }),
     );
   }
@@ -676,6 +756,8 @@ export class GlService {
       });
     }
 
+    const functionalCurrency = await this.getFunctionalCurrency(originalEntry.legalEntityId);
+
     return runInTransaction(() =>
       this.insertEntryWithLines({
         tenantId: originalEntry.tenantId,
@@ -689,6 +771,7 @@ export class GlService {
         reversalOfEntryId: entryId,
         lines: mirroredLines,
         enforceControlAccountRestriction: false,
+        functionalCurrency,
       }),
     );
   }

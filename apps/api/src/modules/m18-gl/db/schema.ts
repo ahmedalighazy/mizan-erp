@@ -135,6 +135,12 @@ export const journalEntries = m18GlSchema.table(
       table.fiscalYear,
       table.entryNumber,
     ),
+    // At most one reversal per entry — enforced by the database, not just
+    // the application's "already reversed" pre-check (Session 3 review
+    // follow-up #C), so two concurrent reverse() calls cannot both succeed.
+    reversalOfEntryUnique: uniqueIndex('journal_entries_reversal_of_entry_unique')
+      .on(table.reversalOfEntryId)
+      .where(sql`${table.reversalOfEntryId} is not null`),
   }),
 );
 

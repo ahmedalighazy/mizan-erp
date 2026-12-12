@@ -116,7 +116,7 @@ export async function loadSeed(filePath: string): Promise<void> {
 
   const org = new OrgService();
   const iam = new IamService(org);
-  const gl = new GlService();
+  const gl = new GlService(org);
 
   const chartOfAccountsPath = path.join(path.dirname(filePath), 'chart_of_accounts.csv');
   const chartOfAccounts = parseChartOfAccountsCsv(readFileSync(chartOfAccountsPath, 'utf8'));
