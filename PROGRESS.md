@@ -1,5 +1,96 @@
 # Progress
 
+## M18 follow-ups (A–D) + Session 4 — M15 items, M16 inventory ledger (done)
+
+Three commits, each pushed after its own green lint+build+test run:
+`e0836b4` (M18 follow-ups), `2641581` (Session 4a — M15 items), `1291024` (Session 4b — M16 inventory).
+
+### M18 follow-ups
+
+A. **Functional currency from the legal entity, not `posting_rules.yaml`.** `GlService` now takes
+   `OrgService` in its constructor and resolves a line's default currency via
+   `org.getLegalEntityById(legalEntityId).functionalCurrency`, in `post()`, `createManualJournalEntry()`
+   and `reverse()`. `OrgService` gained `getLegalEntityById` and `getLocationById` for this and for M16's
+   negative-stock check. `GlModule` now imports `OrgModule`; the two direct `new GlService()` call sites
+   (`seed.ts`, `m18-gl.integration.spec.ts`) became `new GlService(org)`.
+B. **Line FX consistency.** Every resolved line is validated before it's written: functional `amount`
+   must equal `round_half_up(amount_in_currency × fx_rate, 4)`, and a line whose `currency` **is** the
+   functional currency must carry `fx_rate = 1` — both checked even when the cross-multiplication alone
+   would pass (a line can't claim to be "in EGP at a rate of 2" just because the amounts still balance).
+C. **One reversal per entry, enforced by the database.** New partial unique index
+   `journal_entries_reversal_of_entry_unique` on `reversal_of_entry_id WHERE reversal_of_entry_id IS NOT
+   NULL` (migration `0005_bitter_doorman.sql`) — proven with two raw inserts sharing one
+   `reversal_of_entry_id`, bypassing `GlService`'s own "already reversed" application check entirely.
+D. **`GlService.getAccountBalance(legalEntityId, accountCode, asOfDate?, dimensions?)`** — the functional
+   debit-minus-credit balance, as a SQL-side aggregate joined to `journal_entries`, optionally filtered to
+   a date and/or any of the five line dimensions. M16's reconciliation check calls this against `1301`.
+
+### Session 4a — M15 items (minimal)
+
+`apps/api/src/modules/m15-items` (pgSchema `m15_items`): one `items` table — `code`, bilingual name,
+`type` (`stock`/`service`/`non_stock_consumable`), `base_uom`, `status` — unique on `(tenant_id, code)`.
+`ItemsService.upsertItem`/`getItemByCode`/`getItemById` is the only public surface, wired into
+`AppModule`. **Out of scope, as instructed:** UOM conversions, barcodes, batches/serials, tax codes,
+categories.
+
+### Session 4b — M16 inventory ledger, moving weighted average (D-04)
+
+`apps/api/src/modules/m16-inventory` (pgSchema `m16_inventory`): `stock_balances` (per location, derived),
+`item_costs` (per legal entity — the moving-average pool, `qty_on_hand` + `total_value`, average always
+*derived* as `total_value / qty_on_hand` rather than stored, so it can't drift), `stock_movements`
+(append-only; unique on `(legal_entity_id, source_type, source_id)`), `cost_adjustments` (same idempotency
+shape). Cross-module id columns (`tenant_id`, `legal_entity_id`, `location_id`, `item_id`) are logical
+references only — same convention as `m18-gl` — since a real FK across module schemas would violate the
+module-boundary lint rule and couple migrations together.
+
+`InventoryService` (constructor takes `GlService` + `OrgService`):
+- **`receiveStock`/`issueStock`** — each one `runInTransaction`: lock `stock_balances` **then**
+  `item_costs` (fixed order, always in that direction, to rule out a two-table deadlock), insert the
+  `stock_movements` row via `ON CONFLICT DO NOTHING RETURNING` *first* — mirroring `GlService`'s own
+  idempotency-before-mutation order — and only mutate the balance/cost rows and call `gl.post(...)` if
+  that insert actually returned a new row; a resubmit with the same `sourceId` returns the original
+  movement untouched, with no double counting. `issueStock` charges the *current* entity-level moving
+  average and rejects a resulting negative **location** balance unless `locations.allow_negative` is true
+  (checked via `OrgService.getLocationById`).
+- **`splitCostAdjustment(amount, onHandQty, soldQty)`** — a pure proportional-by-quantity split;
+  `sold_share` is `amount − on_hand_share` (not its own division) so the two always sum to exactly
+  `amount` with no rounding drift.
+- **`adjustCost`** — applies `on_hand_share` to `item_costs.total_value` (quantity untouched) and posts via
+  the **existing** `purchase.landed_cost.posted` rule in `seed/posting_rules.yaml` — it already has exactly
+  this shape (`1301` debit `on_hand_share`, `5101` debit `sold_share` if non-zero, `2103` credit `total`),
+  so no YAML change was needed.
+- **`checkReconciliation(legalEntityId)`** — the spec's own invariant: sum of `stock_movements` per
+  `(location, item)` must equal `stock_balances.qty_on_hand`, and total `item_costs.total_value` for the
+  entity must equal `GlService.getAccountBalance(legalEntityId, '1301')`.
+
+**Required test passes with the exact numbers given**, in `m16-inventory.integration.spec.ts`: receive
+1,000 @ 960 → avg 960 → issue 200 → avg still 960 (qty 800, value 768,000) → cost adjustment +140,000 →
+`on_hand_share` 112,000, `sold_share` 28,000 → new value 880,000 → avg 1,100; `checkReconciliation` confirms
+both moves-equal-balances and valuation-equals-GL-1301 (880,000 = 880,000). None of these numbers were
+changed from what was specified.
+
+**Out of scope, as instructed:** reservations, transfers, stock counts, batches/serials, and any costing
+method other than moving weighted average.
+
+### Test results
+
+```
+pnpm run lint   → 0 errors, 0 warnings
+pnpm run build  → all packages OK
+pnpm run test   → 5/5 packages, 55/55 unit tests pass (unchanged from before this session)
+
+pnpm --filter @mizan/api run test:integration (DATABASE_URL -> dockerized postgres) → 9 suites, 55/55 passed:
+  transaction-propagation.integration.spec.ts      3
+  seed-idempotency.integration.spec.ts             1
+  m02-branch-scope.integration.spec.ts             5
+  in-transit-location.integration.spec.ts          4
+  m02-permissions.integration.spec.ts              5
+  branches-permission.integration.spec.ts          5
+  m18-gl.integration.spec.ts                       24  (5 new — follow-ups A/B(x2)/C/D)
+  m15-items.integration.spec.ts                     3  (new)
+  m16-inventory.integration.spec.ts                 5  (new — incl. the required scenario)
+```
+
 ## Session 3 review fixes — M18 GL posting engine (done)
 
 A review of Session 3 found the posting engine — the core of the system — needed nine fixes before
